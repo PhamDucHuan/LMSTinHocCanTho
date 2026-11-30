@@ -31,7 +31,7 @@ function progressXml(ZipArchive $zip, string $name): DOMXPath
 $pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $pdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)');
 $pdo->exec('CREATE TABLE teaching_classes (id INTEGER PRIMARY KEY, class_name TEXT, teacher_id INTEGER, status TEXT, total_sessions INTEGER, sort_order INTEGER)');
-$pdo->exec('CREATE TABLE teaching_class_students (id INTEGER PRIMARY KEY, teaching_class_id INTEGER, student_name TEXT)');
+$pdo->exec('CREATE TABLE teaching_class_students (id INTEGER PRIMARY KEY, teaching_class_id INTEGER, student_name TEXT, completed_on TEXT DEFAULT NULL)');
 $pdo->exec('CREATE TABLE teaching_schedule_slots (id INTEGER PRIMARY KEY, teaching_class_id INTEGER, attendance_status TEXT, makeup_student_id INTEGER, substitute_teacher_id INTEGER, teaching_date TEXT, start_time TEXT, end_time TEXT, is_makeup INTEGER DEFAULT 0)');
 $pdo->exec('CREATE TABLE teaching_schedule_student_attendance (slot_id INTEGER, student_id INTEGER, attendance_status TEXT, PRIMARY KEY (slot_id, student_id))');
 $pdo->exec("INSERT INTO users VALUES (10,'Giáo viên A'),(20,'Giáo viên B')");
@@ -42,7 +42,7 @@ $pdo->exec("INSERT INTO teaching_classes VALUES
     (4,'Lớp tạm dừng',20,'paused',5,4),
     (5,'Lớp chưa có học viên',NULL,'active',0,5),
     (6,'Lớp chưa có lịch',10,'active',0,6)");
-$pdo->exec("INSERT INTO teaching_class_students VALUES
+$pdo->exec("INSERT INTO teaching_class_students (id, teaching_class_id, student_name) VALUES
     (101,1,'An'),(102,1,'Bình'),(201,2,'=SUM(1,2)'),(301,3,'Chi'),(601,6,'Dũng')");
 $pdo->exec("INSERT INTO teaching_schedule_slots (id, teaching_class_id, attendance_status, makeup_student_id, substitute_teacher_id) VALUES
     (1,1,'present',NULL,NULL), (2,1,'present',NULL,NULL),
@@ -92,6 +92,14 @@ progressAssert((int) $students[6][0]['completed'] === 0 && (int) $students[6][0]
 progressAssert(!isset($students[3]), 'Students from unselected classes leaked.');
 progressAssert((int) $all[1]['regular_total'] === 2, 'Unconfigured totals must exclude class absences and personal makeups.');
 progressAssert(teachingProgressExportStudents($pdo, []) === [], 'Empty class list must return no students.');
+$pdo->exec("UPDATE teaching_class_students SET completed_on='2026-11-03' WHERE id=101");
+$finishedStudents = teachingProgressExportStudents($pdo, $all);
+progressAssert((int) $finishedStudents[1][0]['completed'] === 1, 'Completed student must not count later regular or makeup sessions.');
+progressAssert((int) $finishedStudents[1][1]['completed'] === 3, 'Completing one student must not affect another.');
+$finishedSessions = teachingProgressExportSessions($pdo, $all);
+$finishedAn = array_values(array_filter($finishedSessions[1], static fn(array $session): bool => (int) $session['student_id'] === 101));
+progressAssert(array_map('intval', array_column($finishedAn, 'slot_id')) === [1], 'Export must exclude sessions after individual completion.');
+$pdo->exec('UPDATE teaching_class_students SET completed_on=NULL WHERE id=101');
 $sessions = teachingProgressExportSessions($pdo, $all);
 progressAssert(teachingProgressExportSessions($pdo, []) === [], 'Empty class list must return no dated sessions.');
 progressAssert(!isset($sessions[3]) && !isset($sessions[6]), 'Dated sessions leaked outside selected classes or fabricated slots.');

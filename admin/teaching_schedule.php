@@ -65,9 +65,11 @@ function teachingStudentProgress(PDO $pdo, int $classId, int $studentId): array
                 ) THEN 1 ELSE 0 END) AS completed
             FROM teaching_schedule_slots ts
             LEFT JOIN teaching_schedule_student_attendance sa ON sa.slot_id=ts.id AND sa.student_id=?
-            WHERE ts.teaching_class_id=? AND (ts.makeup_student_id IS NULL OR ts.makeup_student_id=?)";
+            JOIN teaching_class_students student ON student.id=? AND student.teaching_class_id=ts.teaching_class_id
+            WHERE ts.teaching_class_id=? AND (ts.makeup_student_id IS NULL OR ts.makeup_student_id=?)
+                AND (student.completed_on IS NULL OR ts.teaching_date<=student.completed_on)";
     $stmt = $pdo->prepare($sql);
-    $stmt->execute([$studentId, $studentId, $studentId, $classId, $studentId]);
+    $stmt->execute([$studentId, $studentId, $studentId, $studentId, $classId, $studentId]);
     $progress = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
     return ['total' => $total, 'eligible' => (int) ($progress['eligible'] ?? 0), 'completed' => (int) ($progress['completed'] ?? 0)];
 }
@@ -75,6 +77,9 @@ function teachingStudentProgress(PDO $pdo, int $classId, int $studentId): array
 function rebalanceStudentSchedule(PDO $pdo, int $classId, int $studentId, int $userId, ?int $protectedSlotId = null): array
 {
     $progress = teachingStudentProgress($pdo, $classId, $studentId);
+    $statusStmt = $pdo->prepare('SELECT completed_on FROM teaching_class_students WHERE id=? AND teaching_class_id=?');
+    $statusStmt->execute([$studentId, $classId]);
+    if ($statusStmt->fetchColumn()) return ['progress' => $progress, 'added_slots' => [], 'deleted_slot_ids' => []];
     $deletedIds = [];
     $deleteStmt = $pdo->prepare('DELETE FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=? AND makeup_student_id=?');
     for ($guard = 0; $guard < 500 && $progress['total'] > 0 && ($progress['eligible'] > $progress['total'] || $progress['completed'] >= $progress['total']); $guard++) {
@@ -188,9 +193,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
             if (!$class) throw new RuntimeException('Không có quyền xem tiến độ lớp này.');
             $students = teachingProgressExportStudents($pdo, [$class]);
             $total = (int) $class['total_sessions'] > 0 ? (int) $class['total_sessions'] : (int) $class['regular_total'];
-            scheduleResponse(['ok' => true, 'students' => $students[$classId] ?? [], 'total' => $total]);
+            scheduleResponse(['ok' => true, 'students' => $students[$classId] ?? [], 'total' => $total, 'can_manage' => canManageTeachingClass($pdo, $classId, (int) $_SESSION['user_id'], $canManageAllSchedules)]);
         }
         if (!canManageTeachingClass($pdo, $classId, (int) $_SESSION['user_id'], $canManageAllSchedules)) throw new RuntimeException('Bạn không có quyền sửa lịch của lớp này.');
+
+        if ($action === 'set_student_completion') {
+            $studentId = (int) ($payload['student_id'] ?? 0);
+            $complete = $payload['completed'] ?? null;
+            if ($studentId <= 0 || !is_bool($complete)) throw new RuntimeException('Thông tin học viên không hợp lệ.');
+            $pdo->beginTransaction();
+            try {
+                $lock = $pdo->prepare('SELECT id FROM teaching_classes WHERE id=? FOR UPDATE');
+                $lock->execute([$classId]);
+                $student = $pdo->prepare('SELECT id FROM teaching_class_students WHERE id=? AND teaching_class_id=? FOR UPDATE');
+                $student->execute([$studentId, $classId]);
+                if (!$student->fetchColumn()) throw new RuntimeException('Học viên không còn thuộc lớp này.');
+                $update = $pdo->prepare('UPDATE teaching_class_students SET completed_on=' . ($complete ? 'COALESCE(completed_on, ?)' : '?') . ' WHERE id=? AND teaching_class_id=?');
+                $update->execute([$complete ? date('Y-m-d') : null, $studentId, $classId]);
+                $pdo->commit();
+            } catch (Throwable $error) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                throw $error;
+            }
+            writeAuditLog($pdo, 'teaching_schedule.student_completion_updated', 'teaching_class_student', $studentId, ['class_id' => $classId, 'completed' => $complete]);
+            scheduleResponse(['ok' => true]);
+        }
 
         if ($action === 'get_class') {
             $stmt = $pdo->prepare('SELECT tc.id, tc.class_name, tc.notes, tc.total_sessions, tc.planned_weekdays, tc.planned_start_date, tc.planned_start_time, tc.planned_end_time, tc.planned_second_start_time, tc.planned_second_end_time, tc.time_shift, tc.teacher_id, tc.status,
@@ -326,7 +353,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
             try {
                 $lockClass = $pdo->prepare('SELECT id FROM teaching_classes WHERE id=? FOR UPDATE');
                 $lockClass->execute([$classId]);
-                $studentsStmt = $pdo->prepare('SELECT id, student_name FROM teaching_class_students WHERE teaching_class_id=? ORDER BY student_name, id');
+                $studentsStmt = $pdo->prepare('SELECT id, student_name, completed_on FROM teaching_class_students WHERE teaching_class_id=? ORDER BY student_name, id');
                 $studentsStmt->execute([$classId]);
                 $classStudents = $studentsStmt->fetchAll(PDO::FETCH_ASSOC);
                 if (count($classStudents) < 2) throw new RuntimeException('Điểm danh riêng chỉ áp dụng cho lớp có từ 2 học viên.');
@@ -339,6 +366,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
                 $slot = $slotLookup->fetch(PDO::FETCH_ASSOC);
                 if (!$slot) throw new RuntimeException('Không tìm thấy buổi học cần điểm danh.');
                 if ((string) $slot['teaching_date'] > date('Y-m-d')) throw new RuntimeException('Chưa thể điểm danh một buổi học trong tương lai.');
+                foreach ($classStudents as $classStudent) {
+                    if ((int) $classStudent['id'] === $studentId && $classStudent['completed_on'] !== null && (string) $slot['teaching_date'] > $classStudent['completed_on']) {
+                        throw new RuntimeException('Học viên đã kết thúc trước buổi học này.');
+                    }
+                }
 
                 $makeupStudentId = (int) ($slot['makeup_student_id'] ?? 0);
                 if ($makeupStudentId > 0) {
@@ -677,15 +709,15 @@ $pausedSql = "SELECT tc.id, tc.class_name, u.name AS teacher_name FROM teaching_
 if (!$canManageAllSchedules) $pausedSql .= ' AND tc.teacher_id=' . (int) $_SESSION['user_id'];
 $pausedSql .= ' ORDER BY tc.updated_at DESC, tc.id DESC';
 $pausedClasses = $pdo->query($pausedSql)->fetchAll();
-$slotStmt = $pdo->prepare('SELECT ts.id, ts.teaching_class_id, ts.teaching_date, ts.start_time, ts.end_time, ts.substitute_teacher_id, ts.attendance_status, ts.makeup_student_id, makeup_student.student_name AS makeup_student_name FROM teaching_schedule_slots ts LEFT JOIN teaching_class_students makeup_student ON makeup_student.id=ts.makeup_student_id WHERE ts.teaching_date BETWEEN ? AND ? ORDER BY ts.teaching_date, ts.start_time, ts.end_time, ts.teaching_class_id, ts.id');
+$slotStmt = $pdo->prepare('SELECT ts.id, ts.teaching_class_id, ts.teaching_date, ts.start_time, ts.end_time, ts.substitute_teacher_id, ts.attendance_status, ts.makeup_student_id, makeup_student.student_name AS makeup_student_name FROM teaching_schedule_slots ts LEFT JOIN teaching_class_students makeup_student ON makeup_student.id=ts.makeup_student_id WHERE ts.teaching_date BETWEEN ? AND ? AND (ts.makeup_student_id IS NULL OR makeup_student.completed_on IS NULL OR ts.teaching_date<=makeup_student.completed_on) ORDER BY ts.teaching_date, ts.start_time, ts.end_time, ts.teaching_class_id, ts.id');
 $slotStmt->execute([$firstDay->format('Y-m-d'), $lastDay->format('Y-m-d')]);
 $slots = [];
 foreach ($slotStmt as $slot) $slots[(int) $slot['teaching_class_id']][$slot['teaching_date']][] = $slot;
 $classStudents = [];
 if ($classes) {
     $classIds = array_map('intval', array_column($classes, 'id'));
-    $studentStmt = $pdo->query('SELECT id, teaching_class_id, student_name FROM teaching_class_students WHERE teaching_class_id IN (' . implode(',', $classIds) . ') ORDER BY student_name, id');
-    foreach ($studentStmt as $student) $classStudents[(int) $student['teaching_class_id']][] = ['id' => (int) $student['id'], 'name' => (string) $student['student_name']];
+    $studentStmt = $pdo->query('SELECT id, teaching_class_id, student_name, completed_on FROM teaching_class_students WHERE teaching_class_id IN (' . implode(',', $classIds) . ') ORDER BY student_name, id');
+    foreach ($studentStmt as $student) $classStudents[(int) $student['teaching_class_id']][] = ['id' => (int) $student['id'], 'name' => (string) $student['student_name'], 'completed_on' => $student['completed_on']];
 }
 $studentAttendanceMap = [];
 $studentAttendanceStmt = $pdo->prepare('SELECT sa.slot_id, sa.student_id, sa.attendance_status FROM teaching_schedule_student_attendance sa JOIN teaching_schedule_slots ts ON ts.id=sa.slot_id WHERE ts.teaching_date BETWEEN ? AND ?');
@@ -1630,7 +1662,7 @@ document.addEventListener('click', (event) => {
         const cell = slot.closest('.schedule-cell');
         const students = classStudents[cell.dataset.classId] || [];
         dialogList.replaceChildren();
-        students.forEach((student) => {
+        students.filter((student) => !student.completed_on || cell.dataset.date <= student.completed_on).forEach((student) => {
             const row = document.createElement('div');
             row.className = 'student-attendance-row';
             const name = document.createElement('strong'); name.textContent = student.name;
@@ -1763,7 +1795,7 @@ document.querySelectorAll('form[method="post"]').forEach((form) => {
 });
 </script>
 <style>
-.student-progress{margin-top:7px;font-size:12px}.student-progress summary{cursor:pointer;color:#93c5fd;font-weight:700}.student-progress-list{display:grid;gap:5px;margin-top:7px}.student-progress-row{display:flex;justify-content:space-between;gap:8px;line-height:1.35}.student-progress-row span{overflow-wrap:anywhere}.student-progress-row strong{white-space:nowrap}
+.student-progress{margin-top:7px;font-size:12px}.student-progress summary{cursor:pointer;color:#93c5fd;font-weight:700}.student-progress-list{display:grid;gap:8px;margin-top:7px}.student-progress-row{display:grid;grid-template-columns:1fr auto;gap:4px 8px;line-height:1.35}.student-progress-row span{overflow-wrap:anywhere}.student-progress-row strong{white-space:nowrap}.student-progress-status{color:#ffd166}.student-progress-action{grid-column:1/-1;justify-self:start;border:1px solid var(--border-color);border-radius:6px;background:transparent;color:#93c5fd;padding:3px 7px;font:inherit;cursor:pointer}.student-progress-action:disabled{opacity:.6;cursor:wait}
 </style>
 <script>
 (() => {
@@ -1784,6 +1816,27 @@ document.querySelectorAll('form[method="post"]').forEach((form) => {
           const name = document.createElement('span'); name.textContent = student.student_name;
           const progress = document.createElement('strong'); progress.textContent = Number(student.completed) + '/' + data.total + ' buổi';
           row.append(name, progress); list.append(row);
+          if (student.completed_on) {
+            const status = document.createElement('span'); status.className = 'student-progress-status';
+            status.textContent = 'Đã kết thúc (' + student.completed_on.split('-').reverse().join('/') + ')';
+            row.append(status);
+          }
+          if (data.can_manage) {
+            const button = document.createElement('button'); button.type = 'button'; button.className = 'student-progress-action';
+            button.textContent = student.completed_on ? 'Mở lại học viên' : 'Kết thúc học viên';
+            button.addEventListener('click', async () => {
+              const completing = !student.completed_on;
+              if (!confirm(completing ? 'Kết thúc học viên ' + student.student_name + '? Các buổi sau hôm nay sẽ không tính vào tiến độ của học viên này.' : 'Mở lại học viên ' + student.student_name + '? Các buổi của lớp sẽ được tính trở lại.')) return;
+              button.disabled = true;
+              try {
+                const response = await fetch(location.href, {method: 'POST', headers: {'Content-Type': 'application/json', 'Accept': 'application/json'}, body: JSON.stringify({action: 'set_student_completion', class_id: Number(panel.dataset.classId), student_id: Number(student.id), completed: completing, csrf_token: token})});
+                const result = await response.json();
+                if (!response.ok || !result.ok) throw new Error(result.message || 'Không thể cập nhật học viên.');
+                location.reload();
+              } catch (error) { alert(error.message); button.disabled = false; }
+            });
+            row.append(button);
+          }
         });
       } catch (error) { list.textContent = error.message; }
     };

@@ -90,7 +90,7 @@ function teachingProgressExportStudents(PDO $pdo, array $classes): array
     $ids = array_map('intval', array_column($classes, 'id'));
     // A personal makeup belongs only to its target student. A regular session counts
     // as learned only when the class is present and that student is not absent.
-    $sql = "SELECT student.id, student.teaching_class_id, student.student_name,
+    $sql = "SELECT student.id, student.teaching_class_id, student.student_name, student.completed_on,
                 SUM(CASE WHEN ts.attendance_status='present'
                     AND (ts.makeup_student_id=student.id OR COALESCE(sa.attendance_status,'present')='present')
                     THEN 1 ELSE 0 END) AS completed,
@@ -102,9 +102,10 @@ function teachingProgressExportStudents(PDO $pdo, array $classes): array
             FROM teaching_class_students student
             LEFT JOIN teaching_schedule_slots ts ON ts.teaching_class_id=student.teaching_class_id
                 AND (ts.makeup_student_id IS NULL OR ts.makeup_student_id=student.id)
+                AND (student.completed_on IS NULL OR ts.teaching_date<=student.completed_on)
             LEFT JOIN teaching_schedule_student_attendance sa ON sa.slot_id=ts.id AND sa.student_id=student.id
             WHERE student.teaching_class_id IN (" . implode(',', array_fill(0, count($ids), '?')) . ")
-            GROUP BY student.id, student.teaching_class_id, student.student_name
+            GROUP BY student.id, student.teaching_class_id, student.student_name, student.completed_on
             ORDER BY student.student_name, student.id";
     $statement = $pdo->prepare($sql);
     $statement->execute($ids);
@@ -128,6 +129,7 @@ function teachingProgressExportSessions(PDO $pdo, array $classes): array
             FROM teaching_class_students student
             JOIN teaching_schedule_slots ts ON ts.teaching_class_id=student.teaching_class_id
                 AND (ts.makeup_student_id IS NULL OR ts.makeup_student_id=student.id)
+                AND (student.completed_on IS NULL OR ts.teaching_date<=student.completed_on)
             LEFT JOIN teaching_schedule_student_attendance sa ON sa.slot_id=ts.id AND sa.student_id=student.id
             LEFT JOIN users replacement ON replacement.id=ts.substitute_teacher_id
             WHERE student.teaching_class_id IN (" . implode(',', array_fill(0, count($ids), '?')) . ")
