@@ -8,6 +8,7 @@ require_once '../includes/audit.php';
 require_once '../includes/schedule_time.php';
 require_once '../includes/teaching_schedule_visibility.php';
 require_once '../includes/teaching_schedule_management.php';
+require_once '../includes/teaching_progress_export.php';
 
 if (!in_array($_SESSION['user_role'] ?? '', ['admin', 'teacher', 'administrative_staff'], true)) {
     header('Location: ../index.php');
@@ -180,6 +181,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
         }
         $classId = (int) ($payload['class_id'] ?? 0);
         if ($classId <= 0) throw new RuntimeException('Lớp học không hợp lệ.');
+        if ($action === 'get_student_progress') {
+            $access = $pdo->prepare('SELECT tc.id, tc.total_sessions, (SELECT COUNT(*) FROM teaching_schedule_slots ts WHERE ts.teaching_class_id=tc.id AND ts.makeup_student_id IS NULL) AS regular_total FROM teaching_classes tc WHERE tc.id=?' . ($canManageAllSchedules ? '' : ' AND (tc.teacher_id=? OR EXISTS (SELECT 1 FROM teaching_schedule_slots own_ts WHERE own_ts.teaching_class_id=tc.id AND own_ts.substitute_teacher_id=?))'));
+            $access->execute($canManageAllSchedules ? [$classId] : [$classId, (int) $_SESSION['user_id'], (int) $_SESSION['user_id']]);
+            $class = $access->fetch(PDO::FETCH_ASSOC);
+            if (!$class) throw new RuntimeException('Không có quyền xem tiến độ lớp này.');
+            $students = teachingProgressExportStudents($pdo, [$class]);
+            $total = (int) $class['total_sessions'] > 0 ? (int) $class['total_sessions'] : (int) $class['regular_total'];
+            scheduleResponse(['ok' => true, 'students' => $students[$classId] ?? [], 'total' => $total]);
+        }
         if (!canManageTeachingClass($pdo, $classId, (int) $_SESSION['user_id'], $canManageAllSchedules)) throw new RuntimeException('Bạn không có quyền sửa lịch của lớp này.');
 
         if ($action === 'get_class') {
@@ -783,7 +793,7 @@ require __DIR__ . '/../includes/teaching_progress_export_form.php';
 </form>
 <script src="../assets/js/teaching-schedule-delete.js?v=<?php echo filemtime(__DIR__ . '/../assets/js/teaching-schedule-delete.js'); ?>"></script>
 <div class="schedule-layout">
-  <section class="schedule-card"><div class="month-bar"><div><h2 style="margin:0"><i class='bx bx-table'></i> Lịch dạy tháng <?php echo $firstDay->format('m/Y'); ?></h2><p class="schedule-note" style="margin-top:6px">Giờ hiển thị theo định dạng 24 giờ. Các nhóm lịch và buổi học tự xếp theo giờ bắt đầu → giờ kết thúc.</p></div><form class="month-control" method="get"><input type="month" name="month" value="<?php echo htmlspecialchars($month); ?>"><button class="btn btn-outline">Xem lịch</button></form></div><div class="calendar-wrap"><table class="schedule-table"><thead><tr><th class="info-head">NHÓM LỊCH / HỌC VIÊN</th><?php foreach ($days as $day): $weekend=(int)$day->format('N')>=6; $isToday=$day->format('Y-m-d')===$todayDate; ?><th class="<?php echo trim(($weekend ? 'weekend ' : '') . ($isToday ? 'today' : '')); ?>"><small><?php echo ['T2','T3','T4','T5','T6','T7','CN'][(int)$day->format('N')-1]; ?></small><br><?php echo $day->format('d'); ?></th><?php endforeach; ?></tr></thead><tbody><?php foreach ($shiftGroups as $shiftKey => $shiftClasses): ?><tr class="shift-header shift-<?php echo $shiftKey; ?>"><td colspan="<?php echo count($days)+1; ?>" class="shift-label" style="--shift-color:<?php echo $shiftColors[$shiftKey]; ?>"><?php echo $shiftLabels[$shiftKey]; ?></td></tr><?php if (empty($shiftClasses)): ?><tr class="shift-zone shift-<?php echo $shiftKey; ?>"><td colspan="<?php echo count($days)+1; ?>" class="shift-empty">Chưa có lịch nào trong ca này</td></tr><?php endif; ?><?php foreach ($shiftClasses as $class): $displayName = (string) $class['class_name']; $learnedSessions = (int) $class['learned_sessions']; $totalClassSessions = (int) $class['total_sessions'] > 0 ? (int) $class['total_sessions'] : (int) $class['scheduled_sessions']; ?><tr class="shift-zone shift-<?php echo $shiftKey; ?>"><td class="info-cell"><div class="class-head"><div class="class-title"><?php echo htmlspecialchars($displayName); ?></div></div><div class="class-meta"><?php echo htmlspecialchars($class['teacher_name'] ?: 'Chưa phân công giáo viên'); ?> · <?php echo (int)$class['student_count']; ?> học viên</div><div class="class-progress <?php echo $totalClassSessions > 0 && $learnedSessions >= $totalClassSessions ? 'is-complete' : ''; ?>" data-progress-class-id="<?php echo (int)$class['id']; ?>" data-learned="<?php echo $learnedSessions; ?>" data-total="<?php echo $totalClassSessions; ?>" title="Số ca đã điểm danh Có học"><i class='bx bx-check-circle'></i><strong class="class-progress-value"><?php echo $learnedSessions; ?>/<?php echo $totalClassSessions; ?> buổi</strong></div><div class="class-meta"><?php echo htmlspecialchars($class['students'] ?: 'Chưa nhập học viên'); ?></div></td><?php foreach ($days as $day): $date=$day->format('Y-m-d'); $cellSlots=$slots[(int)$class['id']][$date]??[]; $weekend=(int)$day->format('N')>=6; ?><td class="schedule-cell <?php echo $weekend ? 'weekend' : ''; ?>" data-class-id="<?php echo (int)$class['id']; ?>" data-class-name="<?php echo htmlspecialchars($displayName, ENT_QUOTES); ?>" data-date="<?php echo $date; ?>"><?php foreach ($cellSlots as $slot): $slotStart=scheduleTime24($slot['start_time']); $slotEnd=scheduleTime24($slot['end_time']); ?><button type="button" class="slot" data-slot-id="<?php echo (int)$slot['id']; ?>" data-start="<?php echo $slotStart; ?>" data-end="<?php echo $slotEnd; ?>"><?php echo scheduleTimeRange24($slotStart, $slotEnd); ?></button><?php endforeach; ?><button type="button" class="add-slot" aria-label="Thêm ca dạy trong ô" title="Thêm ca dạy trong ô">+</button></td><?php endforeach; ?></tr><?php endforeach; ?><?php endforeach; ?><?php if (!$classes): ?><tr><td colspan="<?php echo count($days)+1; ?>" style="padding:34px;text-align:center;color:var(--text-muted)">Chưa có lịch nào. Hãy tạo nhóm lịch đầu tiên bằng nút "Tạo lịch mới".</td></tr><?php endif; ?></tbody></table></div></section>
+  <section class="schedule-card"><div class="month-bar"><div><h2 style="margin:0"><i class='bx bx-table'></i> Lịch dạy tháng <?php echo $firstDay->format('m/Y'); ?></h2><p class="schedule-note" style="margin-top:6px">Giờ hiển thị theo định dạng 24 giờ. Các nhóm lịch và buổi học tự xếp theo giờ bắt đầu → giờ kết thúc.</p></div><form class="month-control" method="get"><input type="month" name="month" value="<?php echo htmlspecialchars($month); ?>"><button class="btn btn-outline">Xem lịch</button></form></div><div class="calendar-wrap"><table class="schedule-table"><thead><tr><th class="info-head">NHÓM LỊCH / HỌC VIÊN</th><?php foreach ($days as $day): $weekend=(int)$day->format('N')>=6; $isToday=$day->format('Y-m-d')===$todayDate; ?><th class="<?php echo trim(($weekend ? 'weekend ' : '') . ($isToday ? 'today' : '')); ?>"><small><?php echo ['T2','T3','T4','T5','T6','T7','CN'][(int)$day->format('N')-1]; ?></small><br><?php echo $day->format('d'); ?></th><?php endforeach; ?></tr></thead><tbody><?php foreach ($shiftGroups as $shiftKey => $shiftClasses): ?><tr class="shift-header shift-<?php echo $shiftKey; ?>"><td colspan="<?php echo count($days)+1; ?>" class="shift-label" style="--shift-color:<?php echo $shiftColors[$shiftKey]; ?>"><?php echo $shiftLabels[$shiftKey]; ?></td></tr><?php if (empty($shiftClasses)): ?><tr class="shift-zone shift-<?php echo $shiftKey; ?>"><td colspan="<?php echo count($days)+1; ?>" class="shift-empty">Chưa có lịch nào trong ca này</td></tr><?php endif; ?><?php foreach ($shiftClasses as $class): $displayName = (string) $class['class_name']; $learnedSessions = (int) $class['learned_sessions']; $totalClassSessions = (int) $class['total_sessions'] > 0 ? (int) $class['total_sessions'] : (int) $class['scheduled_sessions']; ?><tr class="shift-zone shift-<?php echo $shiftKey; ?>"><td class="info-cell"><div class="class-head"><div class="class-title"><?php echo htmlspecialchars($displayName); ?><?php if ($class['status'] === 'completed'): ?><span class="completed-badge">&#272;&#227; k&#7871;t th&#250;c</span><?php endif; ?></div></div><div class="class-meta"><?php echo htmlspecialchars($class['teacher_name'] ?: 'Chưa phân công giáo viên'); ?> · <?php echo (int)$class['student_count']; ?> học viên</div><div class="class-progress <?php echo $totalClassSessions > 0 && $learnedSessions >= $totalClassSessions ? 'is-complete' : ''; ?>" data-progress-class-id="<?php echo (int)$class['id']; ?>" data-learned="<?php echo $learnedSessions; ?>" data-total="<?php echo $totalClassSessions; ?>" title="Số ca đã điểm danh Có học"><i class='bx bx-check-circle'></i><strong class="class-progress-value"><?php echo $learnedSessions; ?>/<?php echo $totalClassSessions; ?> buổi</strong></div><div class="class-meta"><?php echo htmlspecialchars($class['students'] ?: 'Chưa nhập học viên'); ?></div><?php if ((int) $class['student_count'] >= 2): ?><details class="student-progress" data-class-id="<?php echo (int) $class['id']; ?>"><summary>Xem ti&#7871;n &#273;&#7897; t&#7915;ng h&#7885;c vi&#234;n</summary><div class="student-progress-list" aria-live="polite"></div></details><?php endif; ?></td><?php foreach ($days as $day): $date=$day->format('Y-m-d'); $cellSlots=$slots[(int)$class['id']][$date]??[]; $weekend=(int)$day->format('N')>=6; ?><td class="schedule-cell <?php echo $weekend ? 'weekend' : ''; ?>" data-class-id="<?php echo (int)$class['id']; ?>" data-class-name="<?php echo htmlspecialchars($displayName, ENT_QUOTES); ?>" data-date="<?php echo $date; ?>"><?php foreach ($cellSlots as $slot): $slotStart=scheduleTime24($slot['start_time']); $slotEnd=scheduleTime24($slot['end_time']); ?><button type="button" class="slot" data-slot-id="<?php echo (int)$slot['id']; ?>" data-start="<?php echo $slotStart; ?>" data-end="<?php echo $slotEnd; ?>"><?php echo scheduleTimeRange24($slotStart, $slotEnd); ?></button><?php endforeach; ?><button type="button" class="add-slot" aria-label="Thêm ca dạy trong ô" title="Thêm ca dạy trong ô">+</button></td><?php endforeach; ?></tr><?php endforeach; ?><?php endforeach; ?><?php if (!$classes): ?><tr><td colspan="<?php echo count($days)+1; ?>" style="padding:34px;text-align:center;color:var(--text-muted)">Chưa có lịch nào. Hãy tạo nhóm lịch đầu tiên bằng nút "Tạo lịch mới".</td></tr><?php endif; ?></tbody></table></div></section>
 </div>
 <dialog class="schedule-dialog" id="class-dialog"><form method="post" id="class-form"><?php echo csrfField(); ?><input type="hidden" name="action" value="update_class"><input type="hidden" name="class_id" id="edit-class-id"><input type="hidden" name="month" value="<?php echo htmlspecialchars($month); ?>"><input type="hidden" name="scope" value="<?php echo $showOwnSchedule ? 'mine' : 'all'; ?>"><h2 class="dialog-title">Sửa nhóm lịch</h2><label>Tên hiển thị<input name="class_name" id="edit-class-name" required maxlength="191"></label><?php if ($canManageAllSchedules): ?><label>Giáo viên phụ trách<select name="teacher_id" id="edit-teacher-id"><option value="">Chưa phân công</option><?php foreach ($teachers as $teacher): ?><option value="<?php echo (int) $teacher['id']; ?>"><?php echo htmlspecialchars($teacher['name']); ?></option><?php endforeach; ?></select></label><?php endif; ?><label>Ca học<select name="time_shift" id="edit-time-shift"><option value="morning">🌅 Ca sáng (8h – 11h)</option><option value="afternoon">☀️ Ca chiều (14h – 17h)</option><option value="evening">🌙 Ca tối (18h – 21h)</option></select></label><label>Danh sách hiển thị<textarea name="student_names" id="edit-student-names"></textarea></label><div class="dialog-actions"><button class="btn btn-outline" type="button" id="close-class-dialog">Hủy</button><button class="btn btn-primary" type="submit"><i class='bx bx-save'></i> Lưu lịch</button></div></form></dialog>
 <dialog class="schedule-dialog" id="schedule-dialog"><form id="slot-form"><h2 class="dialog-title" id="slot-title">Thêm buổi dạy</h2><p class="schedule-note" id="slot-subtitle"></p><input type="hidden" id="slot-class-id"><input type="hidden" id="slot-date"><input type="hidden" id="slot-id"><label>Chọn nhanh khung giờ<select id="slot-time-preset"><option value="custom">✏️ Giờ tùy chỉnh</option></select></label><div class="time-grid"><label>Giờ bắt đầu (24 giờ)<input id="slot-start" type="time" lang="vi-VN" step="60" required></label><label>Giờ kết thúc (24 giờ)<input id="slot-end" type="time" lang="vi-VN" step="60" required></label></div><p class="schedule-note">Nhập theo dạng HH:mm, ví dụ 08:00 hoặc 18:30.</p><div class="dialog-actions"><button class="btn btn-outline delete-slot" id="delete-slot" type="button" hidden><i class='bx bx-trash'></i> Xóa buổi</button><button class="btn btn-outline" type="button" id="close-dialog">Hủy</button><button class="btn btn-primary" type="submit"><i class='bx bx-save'></i> Lưu thời gian</button></div></form></dialog>
@@ -1583,6 +1593,7 @@ document.addEventListener('click', (event) => {
             paintSlot(slot, result.attendance_status || 'present');
             removeDeletedSlots(result.deleted_slot_ids);
             renderAddedSlots(result, cell);
+            document.dispatchEvent(new CustomEvent('studentprogresschanged', {detail: {classId: +cell.dataset.classId}}));
             dialogStatus.textContent = result.message + ' Đã học ' + result.progress.completed + '/' + result.progress.total + ' buổi.';
             if (activeSlot === slot) renderStudentRows(slot);
         } catch (error) {
@@ -1608,6 +1619,7 @@ document.addEventListener('click', (event) => {
                 const cell = slot.closest('.schedule-cell');
                 const result = await postAttendance({action: 'set_attendance', class_id: +cell.dataset.classId, slot_id: +slot.dataset.slotId, attendance_status: value});
                 paintSlot(slot, result.attendance_status);
+                document.dispatchEvent(new CustomEvent('studentprogresschanged', {detail: {classId: +cell.dataset.classId}}));
             } catch (error) { alert(error.message); }
             container.querySelectorAll('button').forEach((item) => { item.disabled = false; });
         });
@@ -1702,6 +1714,7 @@ document.addEventListener('click', (event) => {
 
     window.enhanceTeachingScheduleSlot = enhanceSlot;
     document.addEventListener('teachingslotsdeleted', ({detail: result}) => {
+        document.dispatchEvent(new CustomEvent('studentprogresschanged', {detail: {classId: +result.class_id}}));
         removeDeletedSlots(result.deleted_slot_ids);
         (result.deleted_slot_ids || []).forEach((id) => {
             delete studentAttendance[id];
@@ -1748,5 +1761,35 @@ document.querySelectorAll('form[method="post"]').forEach((form) => {
   input.value = <?php echo json_encode($selectedDate); ?>;
   form.prepend(input);
 });
+</script>
+<style>
+.student-progress{margin-top:7px;font-size:12px}.student-progress summary{cursor:pointer;color:#93c5fd;font-weight:700}.student-progress-list{display:grid;gap:5px;margin-top:7px}.student-progress-row{display:flex;justify-content:space-between;gap:8px;line-height:1.35}.student-progress-row span{overflow-wrap:anywhere}.student-progress-row strong{white-space:nowrap}
+</style>
+<script>
+(() => {
+  const token = <?php echo json_encode(csrfToken()); ?>;
+  document.querySelectorAll('.student-progress').forEach((panel) => {
+    const loadProgress = async () => {
+      if (!panel.open) return;
+      const list = panel.querySelector('.student-progress-list');
+      list.textContent = 'Đang tải...';
+      try {
+        const response = await fetch(location.href, {method: 'POST', headers: {'Content-Type': 'application/json', 'Accept': 'application/json'}, body: JSON.stringify({action: 'get_student_progress', class_id: Number(panel.dataset.classId), csrf_token: token})});
+        const data = await response.json();
+        if (!response.ok || !data.ok) throw new Error(data.message || 'Không thể tải tiến độ.');
+        list.replaceChildren();
+        if (!data.students.length) { list.textContent = 'Chưa có học viên.'; return; }
+        data.students.forEach((student) => {
+          const row = document.createElement('div'); row.className = 'student-progress-row';
+          const name = document.createElement('span'); name.textContent = student.student_name;
+          const progress = document.createElement('strong'); progress.textContent = Number(student.completed) + '/' + data.total + ' buổi';
+          row.append(name, progress); list.append(row);
+        });
+      } catch (error) { list.textContent = error.message; }
+    };
+    panel.addEventListener('toggle', loadProgress);
+    document.addEventListener('studentprogresschanged', (event) => { if (Number(panel.dataset.classId) === event.detail.classId) loadProgress(); });
+  });
+})();
 </script>
 <?php require_once '../includes/footer.php'; ?>
