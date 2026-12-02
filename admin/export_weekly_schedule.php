@@ -6,6 +6,7 @@ secureSessionStart();
 require_once '../config/database.php';
 require_once '../includes/schedule_time.php';
 require_once '../includes/teaching_schedule_visibility.php';
+require_once '../includes/teaching_schedule_export.php';
 
 global $pdo;
 
@@ -94,7 +95,9 @@ $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-$classSql =
+$matrixClasses = [];
+if (!$isMonthExport) {
+    $classSql =
     "SELECT tc.id, tc.class_name, tc.time_shift, tc.sort_order,
             COALESCE(range_schedule.first_start_time, tc.planned_start_time,
                 CASE tc.time_shift WHEN 'afternoon' THEN '12:00:00' WHEN 'evening' THEN '17:30:00' ELSE '00:00:00' END) AS display_start_time,
@@ -119,35 +122,32 @@ $classSql =
      ) range_schedule ON range_schedule.teaching_class_id=tc.id
      LEFT JOIN teaching_class_students tcs ON tcs.teaching_class_id=tc.id
      " . teachingScheduleClassDatesJoinSql() . "
-     WHERE " . $classVisibility['sql'] . ($isMonthExport
-        ? ' AND EXISTS (SELECT 1 FROM teaching_schedule_slots range_slot WHERE range_slot.teaching_class_id=tc.id AND range_slot.teaching_date BETWEEN ? AND ?)'
-        : '');
-$classParams = [$rangeStart->format('Y-m-d'), $rangeEnd->format('Y-m-d'), ...$classVisibility['params']];
-if ($isMonthExport) {
-    $classParams[] = $rangeStart->format('Y-m-d');
-    $classParams[] = $rangeEnd->format('Y-m-d');
-}
-if ($teacherId !== null) {
-    $classSql .= ' AND (tc.teacher_id=? OR EXISTS (
+     WHERE " . $classVisibility['sql'];
+    $classParams = [$rangeStart->format('Y-m-d'), $rangeEnd->format('Y-m-d'), ...$classVisibility['params']];
+    if ($teacherId !== null) {
+        $classSql .= ' AND (tc.teacher_id=? OR EXISTS (
         SELECT 1 FROM teaching_schedule_slots substitute_slot
-        WHERE substitute_slot.teaching_class_id=tc.id AND substitute_slot.substitute_teacher_id=?';
-    if ($isMonthExport) {
-        $classSql .= ' AND substitute_slot.teaching_date BETWEEN ? AND ?';
+        WHERE substitute_slot.teaching_class_id=tc.id AND substitute_slot.substitute_teacher_id=?))';
+        $classParams[] = $teacherId;
+        $classParams[] = $teacherId;
     }
-    $classSql .= '))';
-    $classParams[] = $teacherId;
-    $classParams[] = $teacherId;
-    if ($isMonthExport) {
-        $classParams[] = $rangeStart->format('Y-m-d');
-        $classParams[] = $rangeEnd->format('Y-m-d');
-    }
-}
-$classSql .=
+    $classSql .=
     " GROUP BY tc.id, tc.class_name, tc.time_shift, tc.sort_order, tc.planned_start_time, tc.planned_end_time, c.title, owner.name, range_schedule.first_start_time, range_schedule.first_end_time
       ORDER BY FIELD(display_time_shift, 'morning', 'afternoon', 'evening'), display_start_time, display_end_time, tc.sort_order, tc.id";
-$classStmt = $pdo->prepare($classSql);
-$classStmt->execute($classParams);
-$matrixClasses = $classStmt->fetchAll(PDO::FETCH_ASSOC);
+    $classStmt = $pdo->prepare($classSql);
+    $classStmt->execute($classParams);
+    $matrixClasses = $classStmt->fetchAll(PDO::FETCH_ASSOC);
+}
+
+$timeSlotNames = [];
+if ($isMonthExport) {
+    $rows = teachingScheduleExportGroupSessions($rows);
+    $presetStmt = $pdo->query('SELECT name, start_time, end_time FROM teaching_shift_presets ORDER BY id');
+    foreach ($presetStmt as $preset) {
+        $timeKey = scheduleTimeRange24($preset['start_time'], $preset['end_time'], ' - ');
+        $timeSlotNames[$timeKey] ??= (string) $preset['name'];
+    }
+}
 
 $shiftLabels = [
     'morning' => 'Ca sáng',
@@ -173,23 +173,36 @@ foreach ($rows as &$row) {
     $shift = scheduleMajorShift($row['start_time'] ?? '', (string) ($row['time_shift'] ?? 'morning'));
     $row['_shift'] = $shift;
     $summaries[$shift]['sessions']++;
-    $summaries[$shift]['classes'][(int) $row['class_id']] = true;
+    foreach ($isMonthExport ? $row['class_ids'] : [(int) $row['class_id']] as $classId) {
+        $summaries[$shift]['classes'][$classId] = true;
+    }
     $summaries[$shift]['students'] += (int) $row['student_count'];
 }
 unset($row);
 
 $matrixSlots = [];
-foreach ($rows as $row) {
-    $matrixSlots[(int) $row['class_id']][(string) $row['teaching_date']][] =
-        scheduleTimeRange24($row['start_time'], $row['end_time'], ' - ');
-}
 $matrixShiftGroups = ['morning' => [], 'afternoon' => [], 'evening' => []];
-foreach ($matrixClasses as $class) {
-    $shift = (string) ($class['display_time_shift'] ?? $class['time_shift'] ?? 'morning');
-    if (!isset($matrixShiftGroups[$shift])) {
-        $shift = 'morning';
+if ($isMonthExport) {
+    foreach ($rows as $row) {
+        $timeKey = scheduleTimeRange24($row['start_time'], $row['end_time'], ' - ');
+        $matrixShiftGroups[$row['_shift']][$timeKey]['sessions'][$row['teaching_date']] = $row;
     }
-    $matrixShiftGroups[$shift][] = $class;
+    foreach ($matrixShiftGroups as &$timeSlots) {
+        ksort($timeSlots, SORT_STRING);
+    }
+    unset($timeSlots);
+} else {
+    foreach ($rows as $row) {
+        $matrixSlots[(int) $row['class_id']][(string) $row['teaching_date']][] =
+            scheduleTimeRange24($row['start_time'], $row['end_time'], ' - ');
+    }
+    foreach ($matrixClasses as $class) {
+        $shift = (string) ($class['display_time_shift'] ?? $class['time_shift'] ?? 'morning');
+        if (!isset($matrixShiftGroups[$shift])) {
+            $shift = 'morning';
+        }
+        $matrixShiftGroups[$shift][] = $class;
+    }
 }
 $periodDays = [];
 for ($day = $rangeStart; $day <= $rangeEnd; $day = $day->modify('+1 day')) {
@@ -205,24 +218,31 @@ $cell = static fn (mixed $value, int $style = 0, string $type = 'string'): array
 ];
 
 $summaryRows = [];
-$summaryMerges = ['A1:J1', 'A2:J2', 'A4:J4', 'A10:J10'];
+$summaryMerges = ['A1:J1', 'A2:J2', 'A4:J4'];
 $summaryRows[] = ['height' => 30, 'cells' => [1 => $cell(
     'TỔNG HỢP LỊCH DẠY ' . $rangeTitle,
     1
 )]];
 $summaryRows[] = ['cells' => [1 => $cell(
-    'Phạm vi: ' . $teacherName . ' · Xuất lúc ' . date('d/m/Y H:i'),
-    2
+    'Phạm vi: ' . $teacherName . ' · Xuất lúc ' . date('d/m/Y H:i')
+        . ($isMonthExport ? "\nCùng ngày và cùng khung giờ tính 1 ca, không phụ thuộc số học viên." : ''),
+    $isMonthExport ? 19 : 2
 )]];
+if ($isMonthExport) {
+    $summaryRows[1]['height'] = 32;
+}
 $summaryRows[] = ['cells' => []];
 $summaryRows[] = ['height' => 22, 'cells' => [1 => $cell('TỔNG HỢP THEO CA HỌC', 3)]];
 $summaryRows[] = ['height' => 26, 'cells' => [
     1 => $cell('Ca học', 4),
-    2 => $cell('Số buổi', 4),
+    2 => $cell($isMonthExport ? 'Số ca' : 'Số buổi', 4),
     3 => $cell('Số lớp', 4),
     4 => $cell('Tổng lượt học viên', 4),
 ]];
 foreach ($summaries as $summary) {
+    if ($isMonthExport && $summary['sessions'] === 0) {
+        continue;
+    }
     $summaryRows[] = ['cells' => [
         1 => $cell($summary['label'], 5),
         2 => $cell($summary['sessions'], 6, 'number'),
@@ -230,11 +250,26 @@ foreach ($summaries as $summary) {
         4 => $cell($summary['students'], 6, 'number'),
     ]];
 }
+if ($isMonthExport) {
+    $allClassIds = [];
+    foreach ($summaries as $summary) {
+        $allClassIds += $summary['classes'];
+    }
+    $summaryRows[] = ['cells' => [
+        1 => $cell('Tổng cộng', 5),
+        2 => $cell(count($rows), 6, 'number'),
+        3 => $cell(count($allClassIds), 6, 'number'),
+        4 => $cell(array_sum(array_column($summaries, 'students')), 6, 'number'),
+    ]];
+}
 $summaryRows[] = ['cells' => []];
-$summaryRows[] = ['height' => 22, 'cells' => [1 => $cell('CHI TIẾT TỪNG BUỔI HỌC', 3)]];
+$detailTitleRow = count($summaryRows) + 1;
+$summaryRows[] = ['height' => 22, 'cells' => [1 => $cell($isMonthExport ? 'CHI TIẾT TỪNG CA HỌC' : 'CHI TIẾT TỪNG BUỔI HỌC', 3)]];
+$summaryMerges[] = 'A' . $detailTitleRow . ':J' . $detailTitleRow;
+$detailHeaderIndex = count($summaryRows);
 $summaryRows[] = ['height' => 30, 'cells' => []];
 foreach (['STT', 'Ngày', 'Thứ', 'Ca học', 'Giờ học', 'Lớp', 'Giáo viên phụ trách', 'Giáo viên dạy thay', 'Số học viên', 'Danh sách học viên'] as $column => $heading) {
-    $summaryRows[10]['cells'][$column + 1] = $cell($heading, 4);
+    $summaryRows[$detailHeaderIndex]['cells'][$column + 1] = $cell($heading, 4);
 }
 
 if ($rows === []) {
@@ -257,11 +292,17 @@ if ($rows === []) {
             $summaryMerges[] = 'A' . $groupRowNumber . ':J' . $groupRowNumber;
         }
 
-        $summaryRows[] = ['height' => 34, 'cells' => [
+        $detailHeight = 34;
+        if ($isMonthExport) {
+            foreach (['display_name', 'teacher_name', 'substitute_teacher_name', 'student_names'] as $field) {
+                $detailHeight = max($detailHeight, min(409, 16 * (substr_count((string) $row[$field], "\n") + 1) + 12));
+            }
+        }
+        $summaryRows[] = ['height' => $detailHeight, 'cells' => [
             1 => $cell($index + 1, 6, 'number'),
             2 => $cell($date->format('d/m/Y'), 5),
             3 => $cell($weekday, 5),
-            4 => $cell($shiftLabels[$row['_shift']] ?? 'Ca học', 5),
+            4 => $cell($isMonthExport ? ($timeSlotNames[$time] ?? $shiftLabels[$row['_shift']]) : ($shiftLabels[$row['_shift']] ?? 'Ca học'), 5),
             5 => $cell($time, 5),
             6 => $cell($row['display_name'], 5),
             7 => $cell($row['teacher_name'] ?: 'Chưa phân công', 5),
@@ -289,7 +330,7 @@ $matrixRows[] = ['height' => 30, 'cells' => [1 => $cell(
     1
 )]];
 $matrixRows[] = ['cells' => [1 => $cell('Phạm vi: ' . $teacherName, 2)]];
-$matrixRows[] = ['height' => 34, 'cells' => [1 => $cell('LỚP / HỌC VIÊN', 8)]];
+$matrixRows[] = ['height' => 34, 'cells' => [1 => $cell($isMonthExport ? 'CA HỌC / GIỜ HỌC' : 'LỚP / HỌC VIÊN', 8)]];
 foreach ($periodDays as $index => $day) {
     $isWeekend = (int) $day->format('N') >= 6;
     $matrixRows[2]['cells'][$index + 2] = $cell(
@@ -299,7 +340,14 @@ foreach ($periodDays as $index => $day) {
 }
 
 $shiftStyleIds = ['morning' => 13, 'afternoon' => 14, 'evening' => 15];
+if ($isMonthExport && $rows === []) {
+    $matrixRows[] = ['height' => 24, 'cells' => [1 => $cell('Không có buổi học có học viên trong tháng này.', 12)]];
+    $matrixMerges[] = 'A4:' . $matrixLastColumn . '4';
+}
 foreach ($matrixShiftGroups as $shiftKey => $classesInShift) {
+    if ($isMonthExport && $classesInShift === []) {
+        continue;
+    }
     $shiftRowNumber = count($matrixRows) + 1;
     $matrixRows[] = ['height' => 24, 'cells' => [
         1 => $cell($matrixShiftTitles[$shiftKey], $shiftStyleIds[$shiftKey]),
@@ -313,7 +361,22 @@ foreach ($matrixShiftGroups as $shiftKey => $classesInShift) {
         continue;
     }
 
-    foreach ($classesInShift as $class) {
+    foreach ($classesInShift as $timeKey => $class) {
+        if ($isMonthExport) {
+            $description = (isset($timeSlotNames[$timeKey]) ? $timeSlotNames[$timeKey] . "\n" : '')
+                . $timeKey . "\n" . count($class['sessions']) . ' ca trong tháng';
+            $rowCells = [1 => $cell($description, 10)];
+            $rowHeight = 58;
+            foreach ($periodDays as $index => $day) {
+                $session = $class['sessions'][$day->format('Y-m-d')] ?? null;
+                $text = $session ? '1 ca · ' . $session['student_count'] . ' học viên'
+                    . ((string) $session['student_names'] !== '' ? "\n" . $session['student_names'] : '') : '';
+                $rowCells[$index + 2] = $cell($text, $session ? 11 : 12);
+                $rowHeight = max($rowHeight, min(409, 16 * (substr_count($text, "\n") + 1) + 12));
+            }
+            $matrixRows[] = ['height' => $rowHeight, 'cells' => $rowCells];
+            continue;
+        }
         $classDescription = (string) $class['display_name']
             . "\n" . ($shiftLabels[$shiftKey] ?? 'Ca học')
             . ' · ' . (string) ($class['teacher_name'] ?: 'Chưa phân công')
@@ -334,7 +397,7 @@ $workbook->addSheet(
     $summaryRows,
     [6, 14, 12, 13, 14, 32, 22, 22, 13, 42],
     $summaryMerges,
-    ['freeze_rows' => 11]
+    ['freeze_rows' => $detailHeaderIndex + 1]
 );
 $workbook->addSheet(
     $isMonthExport ? 'Bảng lịch tháng' : 'Bảng lịch tuần',
