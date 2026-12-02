@@ -8,6 +8,7 @@ require_once '../includes/audit.php';
 require_once '../includes/schedule_time.php';
 require_once '../includes/teaching_schedule_visibility.php';
 require_once '../includes/teaching_schedule_management.php';
+require_once '../includes/teaching_schedule_makeups.php';
 require_once '../includes/teaching_progress_export.php';
 
 if (!in_array($_SESSION['user_role'] ?? '', ['admin', 'teacher', 'administrative_staff'], true)) {
@@ -47,88 +48,6 @@ function teachingClassStudentNames(string $value): array
         if (!isset($uniqueNames[$key])) $uniqueNames[$key] = $name;
     }
     return array_values($uniqueNames);
-}
-
-function teachingStudentProgress(PDO $pdo, int $classId, int $studentId): array
-{
-    $totalStmt = $pdo->prepare('SELECT total_sessions FROM teaching_classes WHERE id=?');
-    $totalStmt->execute([$classId]);
-    $total = max(0, (int) $totalStmt->fetchColumn());
-    $sql = "SELECT
-                SUM(CASE WHEN (
-                    (ts.makeup_student_id IS NULL AND ts.attendance_status<>'absent' AND COALESCE(sa.attendance_status,'present')<>'absent')
-                    OR (ts.makeup_student_id=? AND ts.attendance_status<>'absent')
-                ) THEN 1 ELSE 0 END) AS eligible,
-                SUM(CASE WHEN (
-                    (ts.makeup_student_id IS NULL AND ts.attendance_status='present' AND COALESCE(sa.attendance_status,'present')='present')
-                    OR (ts.makeup_student_id=? AND ts.attendance_status='present')
-                ) THEN 1 ELSE 0 END) AS completed
-            FROM teaching_schedule_slots ts
-            LEFT JOIN teaching_schedule_student_attendance sa ON sa.slot_id=ts.id AND sa.student_id=?
-            JOIN teaching_class_students student ON student.id=? AND student.teaching_class_id=ts.teaching_class_id
-            WHERE ts.teaching_class_id=? AND (ts.makeup_student_id IS NULL OR ts.makeup_student_id=?)
-                AND (student.completed_on IS NULL OR ts.teaching_date<=student.completed_on)";
-    $stmt = $pdo->prepare($sql);
-    $stmt->execute([$studentId, $studentId, $studentId, $studentId, $classId, $studentId]);
-    $progress = $stmt->fetch(PDO::FETCH_ASSOC) ?: [];
-    return ['total' => $total, 'eligible' => (int) ($progress['eligible'] ?? 0), 'completed' => (int) ($progress['completed'] ?? 0)];
-}
-
-function rebalanceStudentSchedule(PDO $pdo, int $classId, int $studentId, int $userId, ?int $protectedSlotId = null): array
-{
-    $progress = teachingStudentProgress($pdo, $classId, $studentId);
-    $statusStmt = $pdo->prepare('SELECT completed_on FROM teaching_class_students WHERE id=? AND teaching_class_id=?');
-    $statusStmt->execute([$studentId, $classId]);
-    if ($statusStmt->fetchColumn()) return ['progress' => $progress, 'added_slots' => [], 'deleted_slot_ids' => []];
-    $deletedIds = [];
-    $deleteStmt = $pdo->prepare('DELETE FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=? AND makeup_student_id=?');
-    for ($guard = 0; $guard < 500 && $progress['total'] > 0 && ($progress['eligible'] > $progress['total'] || $progress['completed'] >= $progress['total']); $guard++) {
-        $params = [$classId, $studentId];
-        $excludeSql = '';
-        if ($protectedSlotId !== null && $protectedSlotId > 0) {
-            $excludeSql = ' AND id<>?';
-            $params[] = $protectedSlotId;
-        }
-        $lastPending = $pdo->prepare("SELECT id FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id=? AND attendance_status='pending' AND teaching_date>=CURDATE(){$excludeSql} ORDER BY teaching_date DESC, start_time DESC, end_time DESC, id DESC LIMIT 1");
-        $lastPending->execute($params);
-        $slotId = (int) $lastPending->fetchColumn();
-        if ($slotId <= 0) break;
-        $deleteStmt->execute([$slotId, $classId, $studentId]);
-        $deletedIds[] = $slotId;
-        $progress = teachingStudentProgress($pdo, $classId, $studentId);
-    }
-
-    $addedSlots = [];
-    if ($progress['total'] <= 0 || $progress['completed'] >= $progress['total'] || $progress['eligible'] >= $progress['total']) {
-        return ['progress' => $progress, 'added_slots' => $addedSlots, 'deleted_slot_ids' => $deletedIds];
-    }
-    $configStmt = $pdo->prepare('SELECT planned_weekdays, planned_start_date, planned_start_time, planned_end_time FROM teaching_classes WHERE id=?');
-    $configStmt->execute([$classId]);
-    $config = $configStmt->fetch(PDO::FETCH_ASSOC) ?: [];
-    $days = plannedWeekdays($config['planned_weekdays'] ?? '');
-    if (!$days || empty($config['planned_start_date']) || empty($config['planned_start_time']) || empty($config['planned_end_time'])) {
-        return ['progress' => $progress, 'added_slots' => $addedSlots, 'deleted_slot_ids' => $deletedIds];
-    }
-    $lastStmt = $pdo->prepare('SELECT MAX(teaching_date) FROM teaching_schedule_slots WHERE teaching_class_id=?');
-    $lastStmt->execute([$classId]);
-    $lastDate = (string) ($lastStmt->fetchColumn() ?: $config['planned_start_date']);
-    $cursor = (new DateTimeImmutable($lastDate))->modify('+1 day');
-    $insert = $pdo->prepare('INSERT INTO teaching_schedule_slots (teaching_class_id, teaching_date, start_time, end_time, is_makeup, makeup_student_id, created_by) VALUES (?, ?, ?, ?, 1, ?, ?)');
-    $needed = $progress['total'] - $progress['eligible'];
-    for ($guard = 0; $needed > 0 && $guard < 3660; $guard++, $cursor = $cursor->modify('+1 day')) {
-        if (!in_array((int) $cursor->format('N'), $days, true)) continue;
-        $insert->execute([$classId, $cursor->format('Y-m-d'), $config['planned_start_time'], $config['planned_end_time'], $studentId, $userId]);
-        $addedSlots[] = [
-            'id' => (int) $pdo->lastInsertId(),
-            'date' => $cursor->format('Y-m-d'),
-            'start_time' => scheduleTime24($config['planned_start_time']),
-            'end_time' => scheduleTime24($config['planned_end_time']),
-            'student_id' => $studentId,
-        ];
-        $needed--;
-    }
-    $progress = teachingStudentProgress($pdo, $classId, $studentId);
-    return ['progress' => $progress, 'added_slots' => $addedSlots, 'deleted_slot_ids' => $deletedIds];
 }
 
 function scheduleResponse(array $payload, int $status = 200): never
@@ -187,7 +106,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
         $classId = (int) ($payload['class_id'] ?? 0);
         if ($classId <= 0) throw new RuntimeException('Lớp học không hợp lệ.');
         if ($action === 'get_student_progress') {
-            $access = $pdo->prepare('SELECT tc.id, tc.total_sessions, (SELECT COUNT(*) FROM teaching_schedule_slots ts WHERE ts.teaching_class_id=tc.id AND ts.makeup_student_id IS NULL) AS regular_total FROM teaching_classes tc WHERE tc.id=?' . ($canManageAllSchedules ? '' : ' AND (tc.teacher_id=? OR EXISTS (SELECT 1 FROM teaching_schedule_slots own_ts WHERE own_ts.teaching_class_id=tc.id AND own_ts.substitute_teacher_id=?))'));
+            $access = $pdo->prepare('SELECT tc.id, tc.total_sessions, (SELECT COUNT(*) FROM teaching_schedule_slots ts WHERE ts.teaching_class_id=tc.id AND ts.makeup_student_id IS NULL AND ts.is_shared_makeup=0) AS regular_total FROM teaching_classes tc WHERE tc.id=?' . ($canManageAllSchedules ? '' : ' AND (tc.teacher_id=? OR EXISTS (SELECT 1 FROM teaching_schedule_slots own_ts WHERE own_ts.teaching_class_id=tc.id AND own_ts.substitute_teacher_id=?))'));
             $access->execute($canManageAllSchedules ? [$classId] : [$classId, (int) $_SESSION['user_id'], (int) $_SESSION['user_id']]);
             $class = $access->fetch(PDO::FETCH_ASSOC);
             if (!$class) throw new RuntimeException('Không có quyền xem tiến độ lớp này.');
@@ -210,6 +129,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
                 if (!$student->fetchColumn()) throw new RuntimeException('Học viên không còn thuộc lớp này.');
                 $update = $pdo->prepare('UPDATE teaching_class_students SET completed_on=' . ($complete ? 'COALESCE(completed_on, ?)' : '?') . ' WHERE id=? AND teaching_class_id=?');
                 $update->execute([$complete ? date('Y-m-d') : null, $studentId, $classId]);
+                rebalanceClassMakeupSchedule($pdo, $classId, (int) $_SESSION['user_id']);
                 $pdo->commit();
             } catch (Throwable $error) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
@@ -299,7 +219,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
             try {
                 $lockClass = $pdo->prepare('SELECT id FROM teaching_classes WHERE id=? FOR UPDATE');
                 $lockClass->execute([$classId]);
-                $slotLookup = $pdo->prepare('SELECT teaching_date, attendance_status, makeup_student_id FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=? FOR UPDATE');
+                $slotLookup = $pdo->prepare('SELECT teaching_date, attendance_status, makeup_student_id, is_shared_makeup FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=? FOR UPDATE');
                 $slotLookup->execute([$slotId, $classId]);
                 $slot = $slotLookup->fetch(PDO::FETCH_ASSOC);
                 if (!$slot) throw new RuntimeException('Không tìm thấy buổi học cần xác nhận.');
@@ -308,7 +228,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
 
                 $updateAttendance = $pdo->prepare('UPDATE teaching_schedule_slots SET attendance_status=? WHERE id=? AND teaching_class_id=?');
                 $updateAttendance->execute([$attendanceStatus, $slotId, $classId]);
-                rebalancePlannedSchedule(
+                if (empty($slot['is_shared_makeup'])) rebalancePlannedSchedule(
                     $pdo,
                     $classId,
                     (int) $_SESSION['user_id'],
@@ -316,14 +236,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
                     $attendanceStatus === 'absent' ? (string) $slot['teaching_date'] : null,
                     $slotId
                 );
-                $studentStmt = $pdo->prepare('SELECT id FROM teaching_class_students WHERE teaching_class_id=?');
-                $studentStmt->execute([$classId]);
-                $studentIds = array_map('intval', $studentStmt->fetchAll(PDO::FETCH_COLUMN));
-                if (count($studentIds) >= 2) {
-                    foreach ($studentIds as $studentId) {
-                        rebalanceStudentSchedule($pdo, $classId, $studentId, (int) $_SESSION['user_id']);
-                    }
-                }
+                $makeupResult = rebalanceClassMakeupSchedule($pdo, $classId, (int) $_SESSION['user_id'], $slotId);
                 $pdo->commit();
             } catch (Throwable $error) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
@@ -335,6 +248,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
             ]);
             scheduleResponse([
                 'ok' => true,
+                ...$makeupResult,
                 'attendance_status' => $attendanceStatus,
                 'message' => $attendanceStatus === 'present'
                     ? 'Đã xác nhận lớp có học.'
@@ -356,16 +270,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
                 $studentsStmt = $pdo->prepare('SELECT id, student_name, completed_on FROM teaching_class_students WHERE teaching_class_id=? ORDER BY student_name, id');
                 $studentsStmt->execute([$classId]);
                 $classStudents = $studentsStmt->fetchAll(PDO::FETCH_ASSOC);
-                if (count($classStudents) < 2) throw new RuntimeException('Điểm danh riêng chỉ áp dụng cho lớp có từ 2 học viên.');
                 $studentNames = [];
                 foreach ($classStudents as $classStudent) $studentNames[(int) $classStudent['id']] = (string) $classStudent['student_name'];
                 if (!isset($studentNames[$studentId])) throw new RuntimeException('Học viên không còn thuộc lớp này.');
 
-                $slotLookup = $pdo->prepare('SELECT teaching_date, attendance_status, makeup_student_id FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=? FOR UPDATE');
+                $slotLookup = $pdo->prepare('SELECT teaching_date, attendance_status, makeup_student_id, is_shared_makeup FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=? FOR UPDATE');
                 $slotLookup->execute([$slotId, $classId]);
                 $slot = $slotLookup->fetch(PDO::FETCH_ASSOC);
                 if (!$slot) throw new RuntimeException('Không tìm thấy buổi học cần điểm danh.');
                 if ((string) $slot['teaching_date'] > date('Y-m-d')) throw new RuntimeException('Chưa thể điểm danh một buổi học trong tương lai.');
+                if (!empty($slot['is_shared_makeup'])) {
+                    $member = $pdo->prepare('SELECT 1 FROM teaching_schedule_makeup_students WHERE slot_id=? AND student_id=?');
+                    $member->execute([$slotId, $studentId]);
+                    if (!$member->fetchColumn()) throw new RuntimeException('Học viên không thuộc ca bù chung này.');
+                }
                 foreach ($classStudents as $classStudent) {
                     if ((int) $classStudent['id'] === $studentId && $classStudent['completed_on'] !== null && (string) $slot['teaching_date'] > $classStudent['completed_on']) {
                         throw new RuntimeException('Học viên đã kết thúc trước buổi học này.');
@@ -382,14 +300,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
                     $pdo->prepare("UPDATE teaching_schedule_slots SET attendance_status='present' WHERE id=? AND teaching_class_id=?")->execute([$slotId, $classId]);
                     $upsert = $pdo->prepare("INSERT INTO teaching_schedule_student_attendance (slot_id, student_id, attendance_status) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE attendance_status=VALUES(attendance_status)");
                     $upsert->execute([$slotId, $studentId, $attendanceStatus]);
-                    rebalancePlannedSchedule($pdo, $classId, (int) $_SESSION['user_id'], true, null, $slotId);
+                    if (empty($slot['is_shared_makeup'])) rebalancePlannedSchedule($pdo, $classId, (int) $_SESSION['user_id'], true, null, $slotId);
                 }
 
-                $targetResult = null;
-                foreach (array_keys($studentNames) as $classStudentId) {
-                    $result = rebalanceStudentSchedule($pdo, $classId, (int) $classStudentId, (int) $_SESSION['user_id'], $classStudentId === $studentId ? $slotId : null);
-                    if ((int) $classStudentId === $studentId) $targetResult = $result;
-                }
+                $makeupResult = rebalanceClassMakeupSchedule($pdo, $classId, (int) $_SESSION['user_id'], $slotId);
                 $pdo->commit();
             } catch (Throwable $error) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
@@ -400,17 +314,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && str_contains((string) ($_SERVER['CO
                 'student_id' => $studentId,
                 'attendance_status' => $attendanceStatus,
             ]);
-            $progress = $targetResult['progress'] ?? teachingStudentProgress($pdo, $classId, $studentId);
+            $progress = teachingStudentProgress($pdo, $classId, $studentId);
             scheduleResponse([
                 'ok' => true,
                 'student_id' => $studentId,
                 'student_name' => $studentNames[$studentId],
                 'attendance_status' => $attendanceStatus,
+                'slot_attendance_status' => $makeupStudentId > 0 ? $attendanceStatus : 'present',
                 'progress' => $progress,
-                'added_slots' => $targetResult['added_slots'] ?? [],
-                'deleted_slot_ids' => $targetResult['deleted_slot_ids'] ?? [],
+                ...$makeupResult,
                 'message' => $attendanceStatus === 'absent' && $progress['completed'] < $progress['total']
-                    ? 'Đã ghi nhận vắng và cân lịch bù riêng cho học viên.'
+                    ? 'Đã ghi nhận vắng và xếp ca bù chung cho các học viên còn thiếu buổi.'
                     : 'Đã cập nhật điểm danh học viên.',
             ]);
         }
@@ -596,6 +510,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $moveAttendance = $pdo->prepare('UPDATE IGNORE teaching_schedule_student_attendance SET student_id=? WHERE student_id=?');
                     $removeOldAttendance = $pdo->prepare('DELETE FROM teaching_schedule_student_attendance WHERE student_id=?');
                     $moveMakeupSlots = $pdo->prepare('UPDATE teaching_schedule_slots SET makeup_student_id=? WHERE makeup_student_id=?');
+                    $moveSharedMembers = $pdo->prepare('UPDATE IGNORE teaching_schedule_makeup_students SET student_id=? WHERE student_id=?');
+                    $removeOldSharedMembers = $pdo->prepare('DELETE FROM teaching_schedule_makeup_students WHERE student_id=?');
                     foreach ($existingStudents->fetchAll(PDO::FETCH_ASSOC) as $student) {
                         $studentRowId = (int) $student['id'];
                         $studentName = (string) $student['student_name'];
@@ -609,6 +525,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $moveAttendance->execute([$keeperId, $studentRowId]);
                             $removeOldAttendance->execute([$studentRowId]);
                             $moveMakeupSlots->execute([$keeperId, $studentRowId]);
+                            $moveSharedMembers->execute([$keeperId, $studentRowId]);
+                            $removeOldSharedMembers->execute([$studentRowId]);
                             $deleteStudent->execute([$studentRowId, $classId]);
                         } else {
                             $existingRosterKeys[$rosterKey] = $studentRowId;
@@ -619,6 +537,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     foreach ($selectedNames as $studentKey => $name) {
                         if (!isset($existingNames[$studentKey])) $insertStudent->execute([$classId, mb_substr($name, 0, 191, 'UTF-8')]);
                     }
+                    rebalanceClassMakeupSchedule($pdo, $classId, (int) $_SESSION['user_id']);
                     $pdo->commit();
                     writeAuditLog($pdo, 'teaching_schedule.class_updated', 'teaching_class', $classId, ['class_name' => $className, 'student_count' => count($names), 'schedule_updated' => $updateSchedule, 'schedule_apply_date' => $updateSchedule ? $scheduleApplyDate : null]);
                     $_SESSION['success'] = $updateSchedule ? 'Đã cập nhật lớp và áp dụng lịch mới từ ' . date('d/m/Y', strtotime($scheduleApplyDate)) . '. Các buổi trước ngày này được giữ nguyên.' : 'Đã cập nhật lớp.';
@@ -681,8 +600,8 @@ $classSql =
      ) range_schedule ON range_schedule.teaching_class_id=tc.id
      LEFT JOIN (
          SELECT teaching_class_id,
-                SUM(CASE WHEN makeup_student_id IS NULL AND attendance_status='present' THEN 1 ELSE 0 END) AS learned_sessions,
-                SUM(CASE WHEN makeup_student_id IS NULL THEN 1 ELSE 0 END) AS scheduled_sessions
+                SUM(CASE WHEN makeup_student_id IS NULL AND is_shared_makeup=0 AND attendance_status='present' THEN 1 ELSE 0 END) AS learned_sessions,
+                SUM(CASE WHEN makeup_student_id IS NULL AND is_shared_makeup=0 THEN 1 ELSE 0 END) AS scheduled_sessions
          FROM teaching_schedule_slots
          GROUP BY teaching_class_id
      ) progress ON progress.teaching_class_id=tc.id
@@ -709,15 +628,20 @@ $pausedSql = "SELECT tc.id, tc.class_name, u.name AS teacher_name FROM teaching_
 if (!$canManageAllSchedules) $pausedSql .= ' AND tc.teacher_id=' . (int) $_SESSION['user_id'];
 $pausedSql .= ' ORDER BY tc.updated_at DESC, tc.id DESC';
 $pausedClasses = $pdo->query($pausedSql)->fetchAll();
-$slotStmt = $pdo->prepare('SELECT ts.id, ts.teaching_class_id, ts.teaching_date, ts.start_time, ts.end_time, ts.substitute_teacher_id, ts.attendance_status, ts.makeup_student_id, makeup_student.student_name AS makeup_student_name FROM teaching_schedule_slots ts LEFT JOIN teaching_class_students makeup_student ON makeup_student.id=ts.makeup_student_id WHERE ts.teaching_date BETWEEN ? AND ? AND (ts.makeup_student_id IS NULL OR makeup_student.completed_on IS NULL OR ts.teaching_date<=makeup_student.completed_on) ORDER BY ts.teaching_date, ts.start_time, ts.end_time, ts.teaching_class_id, ts.id');
+$slotStmt = $pdo->prepare('SELECT ts.id, ts.teaching_class_id, ts.teaching_date, ts.start_time, ts.end_time, ts.substitute_teacher_id, ts.is_shared_makeup, replacement.name AS substitute_teacher_name, ts.attendance_status, ts.makeup_student_id, makeup_student.student_name AS makeup_student_name FROM teaching_schedule_slots ts LEFT JOIN teaching_class_students makeup_student ON makeup_student.id=ts.makeup_student_id LEFT JOIN users replacement ON replacement.id=ts.substitute_teacher_id WHERE ts.teaching_date BETWEEN ? AND ? AND (ts.makeup_student_id IS NULL OR makeup_student.completed_on IS NULL OR ts.teaching_date<=makeup_student.completed_on) ORDER BY ts.teaching_date, ts.start_time, ts.end_time, ts.teaching_class_id, ts.id');
 $slotStmt->execute([$firstDay->format('Y-m-d'), $lastDay->format('Y-m-d')]);
 $slots = [];
 foreach ($slotStmt as $slot) $slots[(int) $slot['teaching_class_id']][$slot['teaching_date']][] = $slot;
 $classStudents = [];
+$sharedMakeupStudents = [];
 if ($classes) {
     $classIds = array_map('intval', array_column($classes, 'id'));
     $studentStmt = $pdo->query('SELECT id, teaching_class_id, student_name, completed_on FROM teaching_class_students WHERE teaching_class_id IN (' . implode(',', $classIds) . ') ORDER BY student_name, id');
     foreach ($studentStmt as $student) $classStudents[(int) $student['teaching_class_id']][] = ['id' => (int) $student['id'], 'name' => (string) $student['student_name'], 'completed_on' => $student['completed_on']];
+    $memberStmt = $pdo->prepare('SELECT member.slot_id, member.student_id FROM teaching_schedule_makeup_students member
+        JOIN teaching_schedule_slots ts ON ts.id=member.slot_id WHERE ts.teaching_date BETWEEN ? AND ?');
+    $memberStmt->execute([$firstDay->format('Y-m-d'), $lastDay->format('Y-m-d')]);
+    foreach ($memberStmt as $member) $sharedMakeupStudents[(int) $member['slot_id']][] = (int) $member['student_id'];
 }
 $studentAttendanceMap = [];
 $studentAttendanceStmt = $pdo->prepare('SELECT sa.slot_id, sa.student_id, sa.attendance_status FROM teaching_schedule_student_attendance sa JOIN teaching_schedule_slots ts ON ts.id=sa.slot_id WHERE ts.teaching_date BETWEEN ? AND ?');
@@ -1355,9 +1279,29 @@ document.addEventListener('click', (event) => {
   });
   grid.after(label);
   const slotSubstitutes = <?php $slotSubstituteMap = []; foreach ($slots as $classSlots) foreach ($classSlots as $dateSlots) foreach ($dateSlots as $savedSlot) $slotSubstituteMap[(int) $savedSlot['id']] = (int) ($savedSlot['substitute_teacher_id'] ?? 0); echo json_encode($slotSubstituteMap); ?>;
+  const classOwners = <?php echo json_encode((object) array_column($classes, 'teacher_id', 'id')); ?>;
+  const scheduleViewerId = <?php echo $canManageAllSchedules ? 'null' : (int) $_SESSION['user_id']; ?>;
+  const teacherNames = new Map(options.map((teacher) => [+teacher.id, teacher.name]));
+  const savedTeacherNames = <?php $savedTeacherNames = []; foreach ($slots as $classSlots) foreach ($classSlots as $dateSlots) foreach ($dateSlots as $savedSlot) if (!empty($savedSlot['substitute_teacher_id']) && !empty($savedSlot['substitute_teacher_name'])) $savedTeacherNames[(int) $savedSlot['substitute_teacher_id']] = $savedSlot['substitute_teacher_name']; echo json_encode((object) $savedTeacherNames, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG); ?>;
+  Object.entries(savedTeacherNames).forEach(([id, name]) => teacherNames.set(+id, name));
+  const paintTransferNote = (button) => {
+    button.querySelector('.slot-transfer-note')?.remove();
+    const classId = button.closest('.schedule-cell')?.dataset.classId;
+    const ownerId = +(classOwners[classId] || 0);
+    const substituteId = +(slotSubstitutes[button.dataset.slotId] || 0);
+    if (!substituteId || substituteId === ownerId || (scheduleViewerId !== null && scheduleViewerId !== ownerId)) return;
+    const note = document.createElement('small');
+    note.className = 'slot-transfer-note';
+    note.style.cssText = 'display:block;margin-top:3px;font-size:10px;font-weight:600;white-space:normal';
+    note.textContent = 'Đã chuyển cho ' + (teacherNames.get(substituteId) || 'giáo viên #' + substituteId);
+    button.append(note);
+  };
+  window.updateTeachingScheduleTransferNote = paintTransferNote;
+  document.querySelectorAll('.schedule-cell .slot').forEach(paintTransferNote);
   document.addEventListener('teachingslotsdeleted', ({detail}) => {
     (detail.deleted_slot_ids || []).forEach((id) => { delete slotSubstitutes[id]; });
     (detail.added_slots || []).forEach((slot) => { slotSubstitutes[slot.id] = +(slot.substitute_teacher_id || 0); });
+    document.querySelectorAll('.schedule-cell .slot').forEach(paintTransferNote);
   });
   document.querySelectorAll('.schedule-cell').forEach((cell) => cell.addEventListener('click', (event) => {
     const slot = event.target.closest('.slot');
@@ -1423,6 +1367,7 @@ document.addEventListener('click', (event) => {
       if ((result.is_new_slot || requestedSlotId <= 0 || movedToAnotherCell) && typeof window.enhanceTeachingScheduleSlot === 'function') {
         window.enhanceTeachingScheduleSlot(slotButton);
       }
+      paintTransferNote(slotButton);
       document.getElementById('slot-id').value = savedSlot.id;
       document.getElementById('schedule-dialog').close();
     } catch (error) {
@@ -1535,6 +1480,7 @@ document.addEventListener('click', (event) => {
     const today = <?php echo json_encode($todayDate); ?>;
     const token = <?php echo json_encode(csrfToken()); ?>;
     const classStudents = <?php echo json_encode($classStudents, JSON_UNESCAPED_UNICODE); ?>;
+    const sharedMakeupStudents = <?php echo json_encode((object) $sharedMakeupStudents); ?>;
     const studentAttendance = <?php echo json_encode($studentAttendanceMap, JSON_UNESCAPED_UNICODE); ?>;
     const attendanceBySlot = <?php $slotAttendanceMap = []; foreach ($slots as $classSlots) foreach ($classSlots as $dateSlots) foreach ($dateSlots as $savedSlot) $slotAttendanceMap[(int) $savedSlot['id']] = (string) ($savedSlot['attendance_status'] ?? 'pending'); echo json_encode($slotAttendanceMap); ?>;
     const makeupStudentBySlot = <?php $slotMakeupStudentMap = []; foreach ($slots as $classSlots) foreach ($classSlots as $dateSlots) foreach ($dateSlots as $savedSlot) if (!empty($savedSlot['makeup_student_id'])) $slotMakeupStudentMap[(int) $savedSlot['id']] = ['id' => (int) $savedSlot['makeup_student_id'], 'name' => (string) $savedSlot['makeup_student_name']]; echo json_encode($slotMakeupStudentMap, JSON_UNESCAPED_UNICODE); ?>;
@@ -1584,7 +1530,7 @@ document.addEventListener('click', (event) => {
         const cell = slot.closest('.schedule-cell');
         if (cell) {
             refreshCellColor(cell);
-            if (!target && previousStatus !== undefined) updateClassLearnedProgress(cell.dataset.classId, previousStatus, status);
+            if (!target && !sharedMakeupStudents[slot.dataset.slotId] && previousStatus !== undefined) updateClassLearnedProgress(cell.dataset.classId, previousStatus, status);
         }
     };
 
@@ -1603,11 +1549,16 @@ document.addEventListener('click', (event) => {
         controls?.remove(); removed.remove(); if (cell) refreshCellColor(cell);
     });
 
-    const renderAddedSlots = (result, sourceCell) => (result.added_slots || []).forEach((added) => {
-        makeupStudentBySlot[added.id] = {id: +result.student_id, name: result.student_name};
+    const renderAddedSlots = (result, sourceCell) => [...(result.added_slots || []), ...(result.updated_slots || [])].forEach((added) => {
+        if (added.is_shared_makeup) {
+            sharedMakeupStudents[added.id] = added.student_ids || [];
+            delete makeupStudentBySlot[added.id];
+        }
         attendanceBySlot[added.id] = 'pending';
         const cell = document.querySelector('.schedule-cell[data-class-id="' + sourceCell.dataset.classId + '"][data-date="' + added.date + '"]');
-        if (!cell || cell.querySelector('.slot[data-slot-id="' + added.id + '"]')) return;
+        if (!cell) return;
+        const existing = cell.querySelector('.slot[data-slot-id="' + added.id + '"]');
+        if (existing) { enhanceSlot(existing); return; }
         const slot = document.createElement('button');
         slot.type = 'button'; slot.className = 'slot'; slot.dataset.slotId = added.id;
         slot.dataset.start = added.start_time; slot.dataset.end = added.end_time;
@@ -1622,7 +1573,7 @@ document.addEventListener('click', (event) => {
             const result = await postAttendance({action: 'set_student_attendance', class_id: +cell.dataset.classId, slot_id: +slot.dataset.slotId, student_id: +studentId, attendance_status: status});
             studentAttendance[slot.dataset.slotId] ||= {};
             studentAttendance[slot.dataset.slotId][studentId] = status;
-            paintSlot(slot, result.attendance_status || 'present');
+            paintSlot(slot, result.slot_attendance_status || result.attendance_status || 'present');
             removeDeletedSlots(result.deleted_slot_ids);
             renderAddedSlots(result, cell);
             document.dispatchEvent(new CustomEvent('studentprogresschanged', {detail: {classId: +cell.dataset.classId}}));
@@ -1651,6 +1602,8 @@ document.addEventListener('click', (event) => {
                 const cell = slot.closest('.schedule-cell');
                 const result = await postAttendance({action: 'set_attendance', class_id: +cell.dataset.classId, slot_id: +slot.dataset.slotId, attendance_status: value});
                 paintSlot(slot, result.attendance_status);
+                removeDeletedSlots(result.deleted_slot_ids);
+                renderAddedSlots(result, cell);
                 document.dispatchEvent(new CustomEvent('studentprogresschanged', {detail: {classId: +cell.dataset.classId}}));
             } catch (error) { alert(error.message); }
             container.querySelectorAll('button').forEach((item) => { item.disabled = false; });
@@ -1660,9 +1613,14 @@ document.addEventListener('click', (event) => {
 
     function renderStudentRows(slot) {
         const cell = slot.closest('.schedule-cell');
-        const students = classStudents[cell.dataset.classId] || [];
+        const members = sharedMakeupStudents[slot.dataset.slotId];
+        const students = (classStudents[cell.dataset.classId] || []).filter((student) => !student.completed_on && (!members || members.includes(+student.id)));
         dialogList.replaceChildren();
-        students.filter((student) => !student.completed_on || cell.dataset.date <= student.completed_on).forEach((student) => {
+        if (students.length === 0) {
+            dialogList.textContent = 'Không còn học viên đang học trong lớp này.';
+            return;
+        }
+        students.forEach((student) => {
             const row = document.createElement('div');
             row.className = 'student-attendance-row';
             const name = document.createElement('strong'); name.textContent = student.name;
@@ -1679,7 +1637,7 @@ document.addEventListener('click', (event) => {
         activeSlot = slot;
         const cell = slot.closest('.schedule-cell');
         dialog.querySelector('.student-attendance-subtitle').textContent = cell.dataset.className + ' · ' + new Date(cell.dataset.date + 'T00:00:00').toLocaleDateString('vi-VN');
-        dialogStatus.textContent = 'Người vắng sẽ được tự xếp lịch bù riêng nếu chưa học đủ số buổi.';
+        dialogStatus.textContent = 'Học viên còn thiếu buổi sẽ được xếp học cùng ca bù chung của lớp.';
         renderStudentRows(slot);
         dialog.showModal();
     };
@@ -1695,7 +1653,7 @@ document.addEventListener('click', (event) => {
         } else {
             controls.append(choiceButton(slot, null, 'present', '✓ Có học', status, controls));
             controls.append(choiceButton(slot, null, 'absent', '✕ Vắng', status, controls));
-            if ((classStudents[cell.dataset.classId] || []).length >= 2) {
+            if (sharedMakeupStudents[slot.dataset.slotId] || (classStudents[cell.dataset.classId] || []).length >= 2) {
                 const individual = document.createElement('button');
                 individual.type = 'button'; individual.className = 'attendance-choice individual-attendance-open'; individual.textContent = '👥 Điểm danh từng người';
                 individual.addEventListener('click', (event) => { event.preventDefault(); event.stopPropagation(); openStudentDialog(slot); });
@@ -1732,6 +1690,8 @@ document.addEventListener('click', (event) => {
         const cell = slot.closest('.schedule-cell');
         const target = makeupStudentBySlot[slot.dataset.slotId];
         if (target) slot.textContent = slot.dataset.start + ' – ' + slot.dataset.end + ' · Bù ' + target.name;
+        if (sharedMakeupStudents[slot.dataset.slotId]) slot.textContent = slot.dataset.start + ' – ' + slot.dataset.end + ' · Bù chung';
+        window.updateTeachingScheduleTransferNote?.(slot);
         paintSlot(slot, status);
         if (!cell || cell.dataset.date > today) return;
         const existingControls = slot.nextElementSibling;

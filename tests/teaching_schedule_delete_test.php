@@ -31,7 +31,8 @@ function deleteFixture(): PDO
     $pdo->exec("CREATE TABLE teaching_schedule_slots (id INTEGER PRIMARY KEY AUTOINCREMENT,
         teaching_class_id INTEGER REFERENCES teaching_classes(id), teaching_date TEXT, start_time TEXT, end_time TEXT,
         attendance_status TEXT NOT NULL DEFAULT 'pending', makeup_student_id INTEGER REFERENCES teaching_class_students(id),
-        is_makeup INTEGER NOT NULL DEFAULT 0, created_by INTEGER)");
+        is_makeup INTEGER NOT NULL DEFAULT 0, is_shared_makeup INTEGER NOT NULL DEFAULT 0, created_by INTEGER)");
+$pdo->exec('CREATE TABLE teaching_schedule_makeup_students (slot_id INTEGER REFERENCES teaching_schedule_slots(id), student_id INTEGER REFERENCES teaching_class_students(id), PRIMARY KEY(slot_id,student_id))');
     $pdo->exec('CREATE TABLE teaching_schedule_student_attendance (slot_id INTEGER REFERENCES teaching_schedule_slots(id),
         student_id INTEGER REFERENCES teaching_class_students(id), attendance_status TEXT, PRIMARY KEY(slot_id,student_id))');
     $pdo->exec('CREATE TABLE learning_classes (id INTEGER PRIMARY KEY, legacy_teaching_class_id INTEGER, class_name TEXT)');

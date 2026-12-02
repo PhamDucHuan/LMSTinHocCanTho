@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/simple_xlsx.php';
 require_once __DIR__ . '/schedule_time.php';
 require_once __DIR__ . '/teaching_schedule_visibility.php';
+require_once __DIR__ . '/teaching_schedule_makeups.php';
 
 /** Validate the selection before querying, so an empty selection never exports all classes. */
 function teachingProgressExportSelection(array $request): array
@@ -50,7 +51,7 @@ function teachingProgressExportClasses(PDO $pdo, int $actorId, string $role, arr
             LEFT JOIN (
                 SELECT teaching_class_id, COUNT(*) AS regular_total
                 FROM teaching_schedule_slots
-                WHERE makeup_student_id IS NULL AND attendance_status<>'absent'
+                WHERE makeup_student_id IS NULL AND is_shared_makeup=0 AND attendance_status<>'absent'
                 GROUP BY teaching_class_id
             ) s ON s.teaching_class_id=tc.id
             " . (isset($request['date']) ? teachingScheduleClassDatesJoinSql() : '') . "
@@ -97,12 +98,14 @@ function teachingProgressExportStudents(PDO $pdo, array $classes): array
                 SUM(CASE WHEN ts.attendance_status='absent'
                     OR (ts.makeup_student_id IS NULL AND sa.attendance_status='absent')
                     THEN 1 ELSE 0 END) AS absent,
-                SUM(CASE WHEN ts.makeup_student_id=student.id AND ts.attendance_status='present'
+                SUM(CASE WHEN (ts.makeup_student_id=student.id OR ts.is_shared_makeup=1) AND ts.attendance_status='present'
+                    AND (ts.makeup_student_id=student.id OR COALESCE(sa.attendance_status,'present')='present')
                     THEN 1 ELSE 0 END) AS makeup_completed
             FROM teaching_class_students student
             LEFT JOIN teaching_schedule_slots ts ON ts.teaching_class_id=student.teaching_class_id
                 AND (ts.makeup_student_id IS NULL OR ts.makeup_student_id=student.id)
                 AND (student.completed_on IS NULL OR ts.teaching_date<=student.completed_on)
+                AND " . teachingSharedMakeupStudentSql() . "
             LEFT JOIN teaching_schedule_student_attendance sa ON sa.slot_id=ts.id AND sa.student_id=student.id
             WHERE student.teaching_class_id IN (" . implode(',', array_fill(0, count($ids), '?')) . ")
             GROUP BY student.id, student.teaching_class_id, student.student_name, student.completed_on
@@ -130,6 +133,7 @@ function teachingProgressExportSessions(PDO $pdo, array $classes): array
             JOIN teaching_schedule_slots ts ON ts.teaching_class_id=student.teaching_class_id
                 AND (ts.makeup_student_id IS NULL OR ts.makeup_student_id=student.id)
                 AND (student.completed_on IS NULL OR ts.teaching_date<=student.completed_on)
+                AND " . teachingSharedMakeupStudentSql() . "
             LEFT JOIN teaching_schedule_student_attendance sa ON sa.slot_id=ts.id AND sa.student_id=student.id
             LEFT JOIN users replacement ON replacement.id=ts.substitute_teacher_id
             WHERE student.teaching_class_id IN (" . implode(',', array_fill(0, count($ids), '?')) . ")

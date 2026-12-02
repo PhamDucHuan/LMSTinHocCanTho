@@ -16,6 +16,8 @@ $slot = static fn (array $changes = []): array => array_replace([
     'time_shift' => 'morning',
     'display_name' => 'Lớp A',
     'teacher_name' => 'Giáo viên A',
+    'teacher_id' => 10,
+    'substitute_teacher_id' => null,
     'substitute_teacher_name' => null,
     'student_count' => '2',
     'student_names' => 'An, Bình',
@@ -60,4 +62,34 @@ scheduleExportAssert(count($occupied) === 1 && $occupied[0]['class_ids'] === [1]
 scheduleExportAssert(teachingScheduleExportGroupSessions([]) === [], 'An empty month must remain empty.');
 scheduleExportAssert(teachingScheduleExportGroupSessions([$slot(['student_count' => '0'])]) === [], 'A month without students must have no sessions.');
 
-echo "[PASS] Shared time slots count once; rosters and teachers preserved; duplicate slots; separate dates and intervals; chronological order; empty classes and months.\n";
+$transferredSlot = $slot(['substitute_teacher_id' => 20, 'substitute_teacher_name' => 'Giáo viên B']);
+$sender = teachingScheduleExportGroupSessions([$transferredSlot], 10);
+scheduleExportAssert(count($sender) === 1 && $sender[0]['class_ids'] === [1], 'Transferred slots must stay visible to the owner.');
+scheduleExportAssert(!$sender[0]['counts_toward_total'] && $sender[0]['counted_class_ids'] === [] && $sender[0]['counted_student_count'] === 0, 'Transferred slots must not count toward the owner teaching totals.');
+scheduleExportAssert($sender[0]['transfer_note'] === 'Đã chuyển cho Giáo viên B', 'Transferred slots must name the receiving teacher.');
+scheduleExportAssert($sender[0]['student_names'] === 'An, Bình', 'Transferred slots must retain their roster.');
+$receiver = teachingScheduleExportGroupSessions([$transferredSlot], 20);
+scheduleExportAssert($receiver[0]['counts_toward_total'] && $receiver[0]['counted_student_count'] === 2, 'Received slots must count toward the substitute teaching totals.');
+scheduleExportAssert($receiver[0]['transfer_note'] === '', 'Received slots must not be labeled as transferred away.');
+$everyone = teachingScheduleExportGroupSessions([$transferredSlot]);
+scheduleExportAssert($everyone[0]['counts_toward_total'], 'Transferring a slot must not remove it from all-teacher totals.');
+
+$mixed = teachingScheduleExportGroupSessions([
+    $transferredSlot,
+    $slot(['class_id' => 2, 'display_name' => 'Lớp B', 'student_count' => '1', 'student_names' => 'Chi']),
+], 10);
+scheduleExportAssert(count($mixed) === 1 && $mixed[0]['counts_toward_total'], 'A shared interval still taught by the owner must count exactly once.');
+scheduleExportAssert($mixed[0]['counted_class_ids'] === [2] && $mixed[0]['counted_student_count'] === 1 && $mixed[0]['student_count'] === 3, 'Mixed intervals must distinguish teaching totals from the full visible roster.');
+scheduleExportAssert($mixed[0]['transfer_note'] === 'Lớp A: Đã chuyển cho Giáo viên B', 'Mixed intervals must identify the transferred class.');
+$allTransferred = teachingScheduleExportGroupSessions([
+    $transferredSlot,
+    $slot(['class_id' => 2, 'substitute_teacher_id' => 30, 'substitute_teacher_name' => 'Giáo viên C']),
+], 10);
+scheduleExportAssert(count($allTransferred) === 1 && !$allTransferred[0]['counts_toward_total'], 'An interval fully transferred to other teachers must count zero for its owner.');
+scheduleExportAssert(str_contains($allTransferred[0]['transfer_note'], 'Giáo viên B') && str_contains($allTransferred[0]['transfer_note'], 'Giáo viên C'), 'Multiple transfers must preserve every receiving teacher.');
+$self = teachingScheduleSlotAssignment($slot(['substitute_teacher_id' => 10, 'substitute_teacher_name' => 'Giáo viên A']), 10);
+scheduleExportAssert($self['counts_toward_total'] && $self['transfer_note'] === '', 'Assigning a slot back to its owner must restore its count and remove the transfer label.');
+scheduleExportAssert(teachingScheduleSlotAssignment($slot(), 10)['counts_toward_total'], 'Regular owner slots must count.');
+scheduleExportAssert(!teachingScheduleSlotAssignment($slot(), 20)['counts_toward_total'], 'Another teacher must not receive credit for an unrelated slot.');
+
+echo "[PASS] Shared intervals, rosters, dates, empty months; outgoing/incoming transfers; sender/receiver/global totals; mixed intervals; multiple recipients; assigning back to the owner.\n";

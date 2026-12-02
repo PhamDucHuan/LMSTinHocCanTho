@@ -6,6 +6,7 @@ secureSessionStart();
 require_once '../config/database.php';
 require_once '../includes/schedule_time.php';
 require_once '../includes/teaching_schedule_visibility.php';
+require_once '../includes/teaching_schedule_assignment.php';
 
 global $pdo;
 $viewerRole = (string) ($_SESSION['user_role'] ?? '');
@@ -87,8 +88,8 @@ if ($teacherId > 0) {
          ) range_schedule ON range_schedule.teaching_class_id=tc.id
          LEFT JOIN (
              SELECT teaching_class_id,
-                    SUM(CASE WHEN makeup_student_id IS NULL AND attendance_status='present' THEN 1 ELSE 0 END) AS learned_sessions,
-                    SUM(CASE WHEN makeup_student_id IS NULL THEN 1 ELSE 0 END) AS scheduled_sessions
+                    SUM(CASE WHEN makeup_student_id IS NULL AND is_shared_makeup=0 AND attendance_status='present' THEN 1 ELSE 0 END) AS learned_sessions,
+                    SUM(CASE WHEN makeup_student_id IS NULL AND is_shared_makeup=0 THEN 1 ELSE 0 END) AS scheduled_sessions
              FROM teaching_schedule_slots
              GROUP BY teaching_class_id
          ) progress ON progress.teaching_class_id=tc.id
@@ -104,9 +105,10 @@ if ($teacherId > 0) {
     $classStmt->execute([$weekStart->format('Y-m-d'), $weekEnd->format('Y-m-d'), ...$classVisibility['params'], $teacherId, $teacherId]);
     $classes = $classStmt->fetchAll(PDO::FETCH_ASSOC);
     $visibleClassIds = array_map('intval', array_column($classes, 'id'));
+    $classStudentCounts = array_column($classes, 'student_count', 'id');
 
     $slotStmt = $pdo->prepare(
-        'SELECT ts.id, ts.teaching_class_id, ts.teaching_date, ts.start_time, ts.end_time, ts.substitute_teacher_id, replacement.name AS substitute_teacher_name
+        'SELECT ts.id, ts.teaching_class_id, ts.teaching_date, ts.start_time, ts.end_time, tc.teacher_id, ts.is_shared_makeup, ts.substitute_teacher_id, replacement.name AS substitute_teacher_name
          FROM teaching_schedule_slots ts
          JOIN teaching_classes tc ON tc.id=ts.teaching_class_id
          LEFT JOIN users replacement ON replacement.id=ts.substitute_teacher_id
@@ -114,10 +116,16 @@ if ($teacherId > 0) {
          ORDER BY ts.teaching_date, ts.start_time, ts.end_time, ts.teaching_class_id, ts.id'
     );
     $slotStmt->execute([$teacherId, $teacherId, $weekStart->format('Y-m-d'), $weekEnd->format('Y-m-d')]);
+    $taughtIntervals = [];
     foreach ($slotStmt as $slot) {
+        $slot = array_merge($slot, teachingScheduleSlotAssignment($slot, $teacherId));
         $slots[(int) $slot['teaching_class_id']][(string) $slot['teaching_date']][] = $slot;
-        $totalSessions++;
+        if ($slot['counts_toward_total'] && (int) ($classStudentCounts[$slot['teaching_class_id']] ?? 0) > 0) {
+            $key = $slot['teaching_date'] . '|' . scheduleTimeRange24($slot['start_time'], $slot['end_time']);
+            $taughtIntervals[$key] = true;
+        }
     }
+    $totalSessions = count($taughtIntervals);
 }
 
 $previousWeek = $weekStart->modify('-7 days')->format('Y-m-d');
@@ -148,7 +156,7 @@ require_once '../includes/header.php';
 
     <section class="schedule-card">
         <div class="month-bar">
-            <div class="month-heading"><h2><i class='bx bx-table'></i> Lịch dạy tuần <?php echo $weekStart->format('d/m'); ?> – <?php echo $weekEnd->format('d/m/Y'); ?></h2><p class="schedule-note"><?php echo $selectedTeacher ? 'Giáo viên: ' . htmlspecialchars($selectedTeacher['name']) . ' · ' . count($classes) . ' lớp · ' . $totalSessions . ' buổi' : 'Chưa có giáo viên để xem lịch'; ?></p></div>
+            <div class="month-heading"><h2><i class='bx bx-table'></i> Lịch dạy tuần <?php echo $weekStart->format('d/m'); ?> – <?php echo $weekEnd->format('d/m/Y'); ?></h2><p class="schedule-note"><?php echo $selectedTeacher ? 'Giáo viên: ' . htmlspecialchars($selectedTeacher['name']) . ' · ' . count($classes) . ' lớp · ' . $totalSessions . ' ca dạy' : 'Chưa có giáo viên để xem lịch'; ?></p></div>
             <div class="schedule-tools">
                 <form method="get" class="teacher-filter" id="teacher-schedule-filter">
                     <label>Giáo viên
@@ -193,7 +201,7 @@ $teacherShiftColors = ['morning' => '#2563eb', 'afternoon' => '#ea580c', 'evenin
                 <?php if (empty($shiftClasses)): ?><tr class="shift-zone shift-<?php echo $shiftKey; ?>"><td colspan="<?php echo count($days)+1; ?>" class="shift-empty">Chưa có lớp nào trong ca này</td></tr><?php endif; ?>
                 <?php foreach ($shiftClasses as $class): $className=(string)($class['course_title'] ?: $class['class_name']); $learnedSessions=(int)$class['learned_sessions']; $totalClassSessions=(int)$class['total_sessions']>0?(int)$class['total_sessions']:(int)$class['scheduled_sessions']; ?>
                 <tr class="shift-zone shift-<?php echo $shiftKey; ?>"><td class="class-info"><strong><?php echo htmlspecialchars($className); ?></strong><small><?php echo (int)$class['student_count']; ?> học viên</small><small class="teacher-class-progress <?php echo $totalClassSessions > 0 && $learnedSessions >= $totalClassSessions ? 'is-complete' : ''; ?>"><i class='bx bx-check-circle'></i> <?php echo $learnedSessions; ?>/<?php echo $totalClassSessions; ?> buổi</small><small><?php echo htmlspecialchars($class['students'] ?: 'Chưa nhập học viên'); ?></small><?php if (!empty($class['notes'])): ?><small class="class-note" title="<?php echo htmlspecialchars($class['notes'], ENT_QUOTES); ?>"><?php echo htmlspecialchars($class['notes']); ?></small><?php endif; ?></td>
-                <?php foreach ($days as $day): $date=$day->format('Y-m-d'); $weekend=(int)$day->format('N')>=6; $isToday=$date===$today; ?><td class="<?php echo trim(($weekend ? 'weekend ' : '') . ($isToday ? 'today' : '')); ?>"><?php foreach ($slots[(int)$class['id']][$date] ?? [] as $slot): ?><span class="schedule-slot"><?php echo scheduleTimeRange24($slot['start_time'], $slot['end_time']); ?></span><?php endforeach; ?></td><?php endforeach; ?></tr>
+                <?php foreach ($days as $day): $date=$day->format('Y-m-d'); $weekend=(int)$day->format('N')>=6; $isToday=$date===$today; ?><td class="<?php echo trim(($weekend ? 'weekend ' : '') . ($isToday ? 'today' : '')); ?>"><?php foreach ($slots[(int)$class['id']][$date] ?? [] as $slot): ?><span class="schedule-slot"><?php echo scheduleTimeRange24($slot['start_time'], $slot['end_time']); ?><?php if (!empty($slot['is_shared_makeup'])): ?><small style="display:block">Ca b? chung</small><?php endif; ?><?php if ($slot['transfer_note'] !== ''): ?><small style="display:block;font-weight:600"><?php echo htmlspecialchars($slot['transfer_note']); ?></small><?php endif; ?></span><?php endforeach; ?></td><?php endforeach; ?></tr>
             <?php endforeach; ?>
             <?php endforeach; ?>
             <?php if (!$classes): ?><tr><td class="empty-view" colspan="<?php echo count($days)+1; ?>">Giáo viên này chưa có lớp đang hoạt động.</td></tr><?php endif; ?>

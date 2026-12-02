@@ -64,10 +64,10 @@ if ($teacherId !== null) {
 
 $classVisibility = teachingScheduleClassVisibilitySql($rangeStart->format('Y-m-d'), $rangeEnd->format('Y-m-d'));
 $sql =
-    "SELECT ts.id, ts.teaching_date, ts.start_time, ts.end_time,
+    "SELECT ts.id, ts.teaching_date, ts.start_time, ts.end_time, ts.substitute_teacher_id,
             tc.id AS class_id, tc.class_name, tc.time_shift, tc.sort_order,
             COALESCE(c.title, tc.class_name) AS display_name,
-            owner.name AS teacher_name, replacement.name AS substitute_teacher_name,
+            tc.teacher_id, owner.name AS teacher_name, replacement.name AS substitute_teacher_name,
             COUNT(DISTINCT tcs.id) AS student_count,
             GROUP_CONCAT(DISTINCT tcs.student_name ORDER BY tcs.student_name SEPARATOR ', ') AS student_names
      FROM teaching_schedule_slots ts
@@ -76,6 +76,9 @@ $sql =
      LEFT JOIN users owner ON owner.id=tc.teacher_id
      LEFT JOIN users replacement ON replacement.id=ts.substitute_teacher_id
      LEFT JOIN teaching_class_students tcs ON tcs.teaching_class_id=tc.id
+        AND (ts.makeup_student_id IS NULL OR ts.makeup_student_id=tcs.id)
+        AND (ts.is_shared_makeup=0 OR EXISTS (SELECT 1 FROM teaching_schedule_makeup_students member
+            WHERE member.slot_id=ts.id AND member.student_id=tcs.id))
      " . teachingScheduleClassDatesJoinSql() . "
      WHERE " . $classVisibility['sql'] . " AND ts.teaching_date BETWEEN ? AND ?";
 $params = [...$classVisibility['params'], $rangeStart->format('Y-m-d'), $rangeEnd->format('Y-m-d')];
@@ -85,15 +88,19 @@ if ($teacherId !== null) {
     $params[] = $teacherId;
 }
 $sql .=
-    " GROUP BY ts.id, ts.teaching_date, ts.start_time, ts.end_time,
+    " GROUP BY ts.id, ts.teaching_date, ts.start_time, ts.end_time, ts.substitute_teacher_id,
                tc.id, tc.class_name, tc.time_shift, tc.sort_order, c.title,
-               owner.name, replacement.name
+               tc.teacher_id, owner.name, replacement.name
       ORDER BY ts.teaching_date, ts.start_time, ts.end_time,
                tc.sort_order, tc.id, ts.id";
 
 $stmt = $pdo->prepare($sql);
 $stmt->execute($params);
 $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+foreach ($rows as &$row) {
+    $row = array_merge($row, teachingScheduleSlotAssignment($row, $teacherId));
+}
+unset($row);
 
 $matrixClasses = [];
 if (!$isMonthExport) {
@@ -141,7 +148,7 @@ if (!$isMonthExport) {
 
 $timeSlotNames = [];
 if ($isMonthExport) {
-    $rows = teachingScheduleExportGroupSessions($rows);
+    $rows = teachingScheduleExportGroupSessions($rows, $teacherId);
     $presetStmt = $pdo->query('SELECT name, start_time, end_time FROM teaching_shift_presets ORDER BY id');
     foreach ($presetStmt as $preset) {
         $timeKey = scheduleTimeRange24($preset['start_time'], $preset['end_time'], ' - ');
@@ -165,6 +172,7 @@ foreach ($shiftLabels as $key => $label) {
     $summaries[$key] = [
         'label' => $label,
         'sessions' => 0,
+        'visible_sessions' => 0,
         'classes' => [],
         'students' => 0,
     ];
@@ -172,11 +180,15 @@ foreach ($shiftLabels as $key => $label) {
 foreach ($rows as &$row) {
     $shift = scheduleMajorShift($row['start_time'] ?? '', (string) ($row['time_shift'] ?? 'morning'));
     $row['_shift'] = $shift;
+    $summaries[$shift]['visible_sessions']++;
+    if (!$row['counts_toward_total']) {
+        continue;
+    }
     $summaries[$shift]['sessions']++;
-    foreach ($isMonthExport ? $row['class_ids'] : [(int) $row['class_id']] as $classId) {
+    foreach ($isMonthExport ? $row['counted_class_ids'] : [(int) $row['class_id']] as $classId) {
         $summaries[$shift]['classes'][$classId] = true;
     }
-    $summaries[$shift]['students'] += (int) $row['student_count'];
+    $summaries[$shift]['students'] += (int) ($isMonthExport ? $row['counted_student_count'] : $row['student_count']);
 }
 unset($row);
 
@@ -194,7 +206,8 @@ if ($isMonthExport) {
 } else {
     foreach ($rows as $row) {
         $matrixSlots[(int) $row['class_id']][(string) $row['teaching_date']][] =
-            scheduleTimeRange24($row['start_time'], $row['end_time'], ' - ');
+            scheduleTimeRange24($row['start_time'], $row['end_time'], ' - ')
+                . ($row['transfer_note'] !== '' ? "\n" . $row['transfer_note'] : '');
     }
     foreach ($matrixClasses as $class) {
         $shift = (string) ($class['display_time_shift'] ?? $class['time_shift'] ?? 'morning');
@@ -225,11 +238,13 @@ $summaryRows[] = ['height' => 30, 'cells' => [1 => $cell(
 )]];
 $summaryRows[] = ['cells' => [1 => $cell(
     'Phạm vi: ' . $teacherName . ' · Xuất lúc ' . date('d/m/Y H:i')
-        . ($isMonthExport ? "\nCùng ngày và cùng khung giờ tính 1 ca, không phụ thuộc số học viên." : ''),
+        . ($isMonthExport ? "\nCùng ngày và cùng khung giờ tính 1 ca, không phụ thuộc số học viên." : '')
+        . ($teacherId !== null ? "\nCa đã chuyển vẫn hiển thị và không cộng vào tổng ca dạy." : ''),
     $isMonthExport ? 19 : 2
 )]];
-if ($isMonthExport) {
-    $summaryRows[1]['height'] = 32;
+if ($isMonthExport || $teacherId !== null) {
+    $summaryRows[1]['height'] = $isMonthExport && $teacherId !== null ? 48 : 32;
+    $summaryRows[1]['cells'][1]['style'] = 19;
 }
 $summaryRows[] = ['cells' => []];
 $summaryRows[] = ['height' => 22, 'cells' => [1 => $cell('TỔNG HỢP THEO CA HỌC', 3)]];
@@ -240,7 +255,7 @@ $summaryRows[] = ['height' => 26, 'cells' => [
     4 => $cell('Tổng lượt học viên', 4),
 ]];
 foreach ($summaries as $summary) {
-    if ($isMonthExport && $summary['sessions'] === 0) {
+    if ($isMonthExport && $summary['visible_sessions'] === 0) {
         continue;
     }
     $summaryRows[] = ['cells' => [
@@ -257,7 +272,7 @@ if ($isMonthExport) {
     }
     $summaryRows[] = ['cells' => [
         1 => $cell('Tổng cộng', 5),
-        2 => $cell(count($rows), 6, 'number'),
+        2 => $cell(array_sum(array_column($summaries, 'sessions')), 6, 'number'),
         3 => $cell(count($allClassIds), 6, 'number'),
         4 => $cell(array_sum(array_column($summaries, 'students')), 6, 'number'),
     ]];
@@ -293,8 +308,8 @@ if ($rows === []) {
         }
 
         $detailHeight = 34;
-        if ($isMonthExport) {
-            foreach (['display_name', 'teacher_name', 'substitute_teacher_name', 'student_names'] as $field) {
+        if ($isMonthExport || $row['transfer_note'] !== '') {
+            foreach (['display_name', 'teacher_name', 'substitute_teacher_name', 'student_names', 'transfer_note'] as $field) {
                 $detailHeight = max($detailHeight, min(409, 16 * (substr_count((string) $row[$field], "\n") + 1) + 12));
             }
         }
@@ -306,7 +321,7 @@ if ($rows === []) {
             5 => $cell($time, 5),
             6 => $cell($row['display_name'], 5),
             7 => $cell($row['teacher_name'] ?: 'Chưa phân công', 5),
-            8 => $cell($row['substitute_teacher_name'] ?: '', 5),
+            8 => $cell($row['transfer_note'] !== '' ? $row['transfer_note'] : ($row['substitute_teacher_name'] ?: ''), 5),
             9 => $cell((int) $row['student_count'], 6, 'number'),
             10 => $cell($row['student_names'] ?: '', 5),
         ]];
@@ -364,13 +379,19 @@ foreach ($matrixShiftGroups as $shiftKey => $classesInShift) {
     foreach ($classesInShift as $timeKey => $class) {
         if ($isMonthExport) {
             $description = (isset($timeSlotNames[$timeKey]) ? $timeSlotNames[$timeKey] . "\n" : '')
-                . $timeKey . "\n" . count($class['sessions']) . ' ca trong tháng';
+                . $timeKey . "\n" . array_sum(array_column($class['sessions'], 'counts_toward_total')) . ' ca dạy trong tháng';
             $rowCells = [1 => $cell($description, 10)];
             $rowHeight = 58;
             foreach ($periodDays as $index => $day) {
                 $session = $class['sessions'][$day->format('Y-m-d')] ?? null;
-                $text = $session ? '1 ca · ' . $session['student_count'] . ' học viên'
-                    . ((string) $session['student_names'] !== '' ? "\n" . $session['student_names'] : '') : '';
+                $text = '';
+                if ($session) {
+                    $text = $session['counts_toward_total']
+                        ? '1 ca · ' . $session['counted_student_count'] . ' học viên'
+                        : $session['student_count'] . ' học viên';
+                    if ($session['transfer_note'] !== '') $text .= "\n" . $session['transfer_note'];
+                    if ((string) $session['student_names'] !== '') $text .= "\n" . $session['student_names'];
+                }
                 $rowCells[$index + 2] = $cell($text, $session ? 11 : 12);
                 $rowHeight = max($rowHeight, min(409, 16 * (substr_count($text, "\n") + 1) + 12));
             }

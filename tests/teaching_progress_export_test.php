@@ -32,7 +32,8 @@ $pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE
 $pdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)');
 $pdo->exec('CREATE TABLE teaching_classes (id INTEGER PRIMARY KEY, class_name TEXT, teacher_id INTEGER, status TEXT, total_sessions INTEGER, sort_order INTEGER)');
 $pdo->exec('CREATE TABLE teaching_class_students (id INTEGER PRIMARY KEY, teaching_class_id INTEGER, student_name TEXT, completed_on TEXT DEFAULT NULL)');
-$pdo->exec('CREATE TABLE teaching_schedule_slots (id INTEGER PRIMARY KEY, teaching_class_id INTEGER, attendance_status TEXT, makeup_student_id INTEGER, substitute_teacher_id INTEGER, teaching_date TEXT, start_time TEXT, end_time TEXT, is_makeup INTEGER DEFAULT 0)');
+$pdo->exec('CREATE TABLE teaching_schedule_slots (id INTEGER PRIMARY KEY, teaching_class_id INTEGER, attendance_status TEXT, makeup_student_id INTEGER, substitute_teacher_id INTEGER, teaching_date TEXT, start_time TEXT, end_time TEXT, is_makeup INTEGER DEFAULT 0, is_shared_makeup INTEGER NOT NULL DEFAULT 0)');
+$pdo->exec('CREATE TABLE teaching_schedule_makeup_students (slot_id INTEGER, student_id INTEGER, PRIMARY KEY(slot_id,student_id))');
 $pdo->exec('CREATE TABLE teaching_schedule_student_attendance (slot_id INTEGER, student_id INTEGER, attendance_status TEXT, PRIMARY KEY (slot_id, student_id))');
 $pdo->exec("INSERT INTO users VALUES (10,'Giáo viên A'),(20,'Giáo viên B')");
 $pdo->exec("INSERT INTO teaching_classes VALUES

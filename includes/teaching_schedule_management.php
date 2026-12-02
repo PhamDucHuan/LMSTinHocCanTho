@@ -39,11 +39,11 @@ function appendPlannedSlots(PDO $pdo, int $classId, int $userId, ?string $notBef
     if ($total <= 0 || !$days || empty($config['planned_start_date']) || !$dailyRanges) return;
     // Buổi vắng được giữ lại làm lịch sử, nhưng không tính vào số buổi thực học
     // đã cấu hình. Vì vậy mỗi lần có buổi vắng, lịch sẽ được nối thêm ở phía sau.
-    $countStmt = $pdo->prepare("SELECT COUNT(*) FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id IS NULL AND attendance_status<>'absent'");
+    $countStmt = $pdo->prepare("SELECT COUNT(*) FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id IS NULL AND is_shared_makeup=0 AND attendance_status<>'absent'");
     $countStmt->execute([$classId]);
     $remaining = $total - (int) $countStmt->fetchColumn();
     if ($remaining <= 0) return;
-    $lastStmt = $pdo->prepare('SELECT MAX(teaching_date) FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id IS NULL');
+    $lastStmt = $pdo->prepare('SELECT MAX(teaching_date) FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id IS NULL AND is_shared_makeup=0');
     $lastStmt->execute([$classId]);
     $lastDate = $lastStmt->fetchColumn();
     // Khi vừa xóa buổi cuối, MAX() sẽ lùi về buổi trước đó. Lấy thêm ngày vừa
@@ -73,7 +73,7 @@ function rebalancePlannedSchedule(PDO $pdo, int $classId, int $userId, bool $tri
     $total = (int) $configStmt->fetchColumn();
     if ($total <= 0) return;
     if ($trimExcess) {
-        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id IS NULL AND attendance_status<>'absent'");
+        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id IS NULL AND is_shared_makeup=0 AND attendance_status<>'absent'");
         $deleteStmt = $pdo->prepare('DELETE FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=?');
         for ($guard = 0; $guard < 500; $guard++) {
             $countStmt->execute([$classId]);
@@ -87,7 +87,7 @@ function rebalancePlannedSchedule(PDO $pdo, int $classId, int $userId, bool $tri
                 $excludeSql = ' AND id<>?';
                 $params[] = $protectedSlotId;
             }
-            $lastPending = $pdo->prepare("SELECT id FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id IS NULL AND attendance_status='pending' AND teaching_date>=CURDATE(){$excludeSql} ORDER BY teaching_date DESC, start_time DESC, end_time DESC, id DESC LIMIT 1");
+            $lastPending = $pdo->prepare("SELECT id FROM teaching_schedule_slots WHERE teaching_class_id=? AND makeup_student_id IS NULL AND is_shared_makeup=0 AND attendance_status='pending' AND teaching_date>=CURDATE(){$excludeSql} ORDER BY teaching_date DESC, start_time DESC, end_time DESC, id DESC LIMIT 1");
             $lastPending->execute($params);
             $slotId = (int) $lastPending->fetchColumn();
             if ($slotId <= 0) break;
@@ -112,6 +112,9 @@ function teachingScheduleDeleteClass(PDO $pdo, int $classId, int $actorId, bool 
             throw new DomainException('Bạn không có quyền xóa nhóm lịch này.');
         }
         $pdo->prepare('DELETE FROM teaching_schedule_student_attendance
+            WHERE slot_id IN (SELECT id FROM teaching_schedule_slots WHERE teaching_class_id=?)
+               OR student_id IN (SELECT id FROM teaching_class_students WHERE teaching_class_id=?)')->execute([$classId, $classId]);
+        $pdo->prepare('DELETE FROM teaching_schedule_makeup_students
             WHERE slot_id IN (SELECT id FROM teaching_schedule_slots WHERE teaching_class_id=?)
                OR student_id IN (SELECT id FROM teaching_class_students WHERE teaching_class_id=?)')->execute([$classId, $classId]);
         $pdo->prepare('DELETE FROM teaching_schedule_slots WHERE teaching_class_id=?')->execute([$classId]);
@@ -141,7 +144,7 @@ function teachingScheduleDeleteSlot(PDO $pdo, int $classId, int $slotId, int $ac
         if (!$class || (!$canManageAll && (int) $class['teacher_id'] !== $actorId)) {
             throw new DomainException('Bạn không có quyền xóa buổi dạy của lớp này.');
         }
-        $lookup = $pdo->prepare('SELECT teaching_date, makeup_student_id FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=?' . $lock);
+        $lookup = $pdo->prepare('SELECT teaching_date, makeup_student_id, is_shared_makeup FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=?' . $lock);
         $lookup->execute([$slotId, $classId]);
         $slot = $lookup->fetch(PDO::FETCH_ASSOC);
         if (!$slot) throw new RuntimeException('Không tìm thấy buổi dạy hoặc buổi đã được xóa.');
@@ -149,11 +152,12 @@ function teachingScheduleDeleteSlot(PDO $pdo, int $classId, int $slotId, int $ac
         $lastIdLookup->execute([$classId]);
         $lastId = (int) $lastIdLookup->fetchColumn();
         $pdo->prepare('DELETE FROM teaching_schedule_student_attendance WHERE slot_id=?')->execute([$slotId]);
+        $pdo->prepare('DELETE FROM teaching_schedule_makeup_students WHERE slot_id=?')->execute([$slotId]);
         $delete = $pdo->prepare('DELETE FROM teaching_schedule_slots WHERE id=? AND teaching_class_id=?');
         $delete->execute([$slotId, $classId]);
         if ($delete->rowCount() !== 1) throw new RuntimeException('Không thể xóa buổi dạy. Vui lòng thử lại.');
         // Personal makeups do not reduce the regular class schedule.
-        if (empty($slot['makeup_student_id'])) {
+        if (empty($slot['makeup_student_id']) && empty($slot['is_shared_makeup'])) {
             $notBefore = (new DateTimeImmutable((string) $slot['teaching_date']))->modify('+1 day')->format('Y-m-d');
             rebalancePlannedSchedule($pdo, $classId, $actorId, false, $notBefore);
         }
@@ -170,8 +174,8 @@ function teachingScheduleDeleteSlot(PDO $pdo, int $classId, int $slotId, int $ac
             ];
         }
         $progressLookup = $pdo->prepare("SELECT
-            SUM(CASE WHEN makeup_student_id IS NULL THEN 1 ELSE 0 END) AS scheduled,
-            SUM(CASE WHEN makeup_student_id IS NULL AND attendance_status='present' THEN 1 ELSE 0 END) AS learned
+            SUM(CASE WHEN makeup_student_id IS NULL AND is_shared_makeup=0 THEN 1 ELSE 0 END) AS scheduled,
+            SUM(CASE WHEN makeup_student_id IS NULL AND is_shared_makeup=0 AND attendance_status='present' THEN 1 ELSE 0 END) AS learned
             FROM teaching_schedule_slots WHERE teaching_class_id=?");
         $progressLookup->execute([$classId]);
         $progress = $progressLookup->fetch(PDO::FETCH_ASSOC);

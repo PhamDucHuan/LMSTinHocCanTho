@@ -11,7 +11,7 @@ function visibilityAssert(bool $condition, string $message): void
 $pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $pdo->exec('CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)');
 $pdo->exec('CREATE TABLE teaching_classes (id INTEGER PRIMARY KEY, class_name TEXT, teacher_id INTEGER, status TEXT, total_sessions INTEGER, sort_order INTEGER, planned_start_date TEXT, created_at TEXT, updated_at TEXT)');
-$pdo->exec('CREATE TABLE teaching_schedule_slots (id INTEGER PRIMARY KEY, teaching_class_id INTEGER, teaching_date TEXT, attendance_status TEXT, makeup_student_id INTEGER, substitute_teacher_id INTEGER)');
+$pdo->exec('CREATE TABLE teaching_schedule_slots (id INTEGER PRIMARY KEY, teaching_class_id INTEGER, teaching_date TEXT, attendance_status TEXT, makeup_student_id INTEGER, substitute_teacher_id INTEGER, is_shared_makeup INTEGER NOT NULL DEFAULT 0)');
 $pdo->exec("INSERT INTO users VALUES (10,'Giáo viên A'),(20,'Giáo viên B')");
 $pdo->exec("INSERT INTO teaching_classes VALUES
     (1,'Đang hoạt động',10,'active',10,1,'2026-11-01','2026-10-01 08:00:00','2026-11-10 08:00:00'),
@@ -25,7 +25,7 @@ $pdo->exec("INSERT INTO teaching_classes VALUES
     (9,'Chưa tới buổi đầu',10,'active',0,9,NULL,'2026-09-01 08:00:00','2026-10-01 08:00:00'),
     (10,'Bắt đầu chủ nhật',10,'active',10,10,'2026-11-08','2026-09-01 08:00:00','2026-10-01 08:00:00'),
     (11,'Bắt đầu thứ hai sau',10,'active',10,11,'2026-11-09','2026-09-01 08:00:00','2026-10-01 08:00:00')");
-$pdo->exec("INSERT INTO teaching_schedule_slots VALUES
+$pdo->exec("INSERT INTO teaching_schedule_slots (id,teaching_class_id,teaching_date,attendance_status,makeup_student_id,substitute_teacher_id) VALUES
     (1,1,'2026-11-03','present',NULL,NULL),(2,1,'2026-11-30','pending',NULL,NULL),
     (3,2,'2026-09-02','present',NULL,NULL),(4,2,'2026-10-18','present',NULL,NULL),
     (5,3,'2026-12-02','pending',NULL,NULL),
